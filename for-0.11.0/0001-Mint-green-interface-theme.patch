@@ -1,4 +1,4 @@
-From 87f5c56bc2a253aeb3eb3b4de43e8d196872c7b4 Mon Sep 17 00:00:00 2001
+From 8f0da6d36e9d61e632d6c408d1c97e66a206b42b Mon Sep 17 00:00:00 2001
 From: KhianKrub Plus <noreply@example.invalid>
 Date: Mon, 7 Dec 2026 19:47:07 +0700
 Subject: [PATCH 01/10] Mint green interface theme
@@ -19,11 +19,11 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  .../crates/ui-egui/src/band_motifs.rs         |  15 +-
  .../khiankrub/crates/ui-egui/src/i18n/th.tsv  |   2 +
  sources/khiankrub/crates/ui-egui/src/lib.rs   |   7 +-
- .../crates/ui-egui/src/mint_theme.rs          | 294 ++++++++++++++++++
+ .../crates/ui-egui/src/mint_theme.rs          | 296 ++++++++++++++++++
  .../khiankrub/crates/ui-egui/src/options.rs   |  30 +-
  sources/khiankrub/crates/ui-egui/src/theme.rs |  33 +-
  sources/khiankrub/docs/control-protocol.md    |   4 +-
- 8 files changed, 359 insertions(+), 34 deletions(-)
+ 8 files changed, 361 insertions(+), 34 deletions(-)
  create mode 100644 sources/khiankrub/crates/ui-egui/src/mint_theme.rs
 
 diff --git a/sources/khiankrub/crates/ui-egui/src/backstage.rs b/sources/khiankrub/crates/ui-egui/src/backstage.rs
@@ -146,10 +146,10 @@ index c63132d..312a31f 100644
              self.applied_theme = Some(effective);
 diff --git a/sources/khiankrub/crates/ui-egui/src/mint_theme.rs b/sources/khiankrub/crates/ui-egui/src/mint_theme.rs
 new file mode 100644
-index 0000000..3d3fa05
+index 0000000..6d47e17
 --- /dev/null
 +++ b/sources/khiankrub/crates/ui-egui/src/mint_theme.rs
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,296 @@
 +//! The "Mint green" interface theme.
 +//!
 +//! A light theme with a lime-mint band at the top (`#B9FF66`), near-black ink (`#191A23`) for text,
@@ -340,7 +340,9 @@ index 0000000..3d3fa05
 +    #[test]
 +    fn the_mint_theme_is_readable() {
 +        let t = Tokens::mint();
-+        for (name, bg) in [("ribbon", t.ribbon), ("input", t.input), ("panel", t.panel), ("menu", t.menu), ("canvas", t.canvas), ("status bar", t.status_bar)] {
++        for (name, bg) in
++            [("ribbon", t.ribbon), ("input", t.input), ("panel", t.panel), ("menu", t.menu), ("canvas", t.canvas), ("status bar", t.status_bar)]
++        {
 +            for (what, fg) in [("text", t.text), ("dim text", t.text_dim)] {
 +                let r = contrast(fg, bg);
 +                assert!(r >= 4.5, "{what} on {name} is {r:.2}:1");

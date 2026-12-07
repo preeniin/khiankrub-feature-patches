@@ -1,4 +1,4 @@
-From 000dfed74782a54b9d580dbab5c2685fef30f0e7 Mon Sep 17 00:00:00 2001
+From 6d25b4e8803f16baa3de77a7bc47836fc561876f Mon Sep 17 00:00:00 2001
 From: KhianKrub Plus <noreply@example.invalid>
 Date: Mon, 7 Dec 2026 19:47:08 +0700
 Subject: [PATCH 05/10] Insert > Emoji: a picker of colour emoji
@@ -33,7 +33,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 ---
  sources/khiankrub/ATTRIBUTION.md              |    1 +
  .../khiankrub/crates/engine/src/cmd/insert.rs |   37 +
- sources/khiankrub/crates/fonts/src/fontdb.rs  |   47 +-
+ sources/khiankrub/crates/fonts/src/fontdb.rs  |   51 +-
  sources/khiankrub/crates/fonts/src/lib.rs     |   25 +-
  sources/khiankrub/crates/fonts/src/script.rs  |   30 +
  .../crates/ui-egui/src/custom_icons.rs        |   66 +
@@ -44,7 +44,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  sources/khiankrub/crates/ui-egui/src/lib.rs   |    2 +
  .../khiankrub/crates/ui-egui/src/ribbon.rs    |   14 +
  .../khiankrub/crates/ui-egui/src/widgets.rs   |   21 +-
- 13 files changed, 2618 insertions(+), 7 deletions(-)
+ 13 files changed, 2622 insertions(+), 7 deletions(-)
  create mode 100644 sources/khiankrub/crates/ui-egui/src/custom_icons.rs
  create mode 100644 sources/khiankrub/crates/ui-egui/src/emoji_data.tsv
  create mode 100644 sources/khiankrub/crates/ui-egui/src/emoji_picker.rs
@@ -121,10 +121,10 @@ index 6b74957..5bd19f5 100644
      fn date_pictures() {
          let d = format_date("yyyy-MM-dd");
 diff --git a/sources/khiankrub/crates/fonts/src/fontdb.rs b/sources/khiankrub/crates/fonts/src/fontdb.rs
-index 5048362..caf0686 100644
+index 5048362..62caefb 100644
 --- a/sources/khiankrub/crates/fonts/src/fontdb.rs
 +++ b/sources/khiankrub/crates/fonts/src/fontdb.rs
-@@ -574,15 +574,17 @@ const RUN_FALLBACK_CACHE_CHARS: usize = 1 << 20;
+@@ -574,15 +574,19 @@ const RUN_FALLBACK_CACHE_CHARS: usize = 1 << 20;
  /// complex-script character `complex` (Thai, Myanmar…) faces with OpenType layout tables, the
  /// script's own families first, as the per-character fallback ranks them; then the fallback
  /// family, upright, nearest to regular weight.
@@ -140,11 +140,13 @@ index 5048362..caf0686 100644
          None => (false, 0),
      };
 -    order.sort_by_key(|f| (rank(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32));
-+    order.sort_by_key(|f| (rank(f), colour(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32));
++    order.sort_by_key(|f| {
++        (rank(f), colour(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32)
++    });
      order
  }
  
-@@ -1504,6 +1506,7 @@ impl FontDb {
+@@ -1504,6 +1508,7 @@ impl FontDb {
  
      /// The fallback face for `c`, and the number of loaded faces it was chosen from.
      fn search_fallback(&self, c: char, exclude: u32) -> (Option<Arc<FontFace>>, usize) {
@@ -152,7 +154,7 @@ index 5048362..caf0686 100644
          let (found, n) = self.loaded_fallback(c, exclude);
          if found.is_some() {
              return (found, n);
-@@ -1547,7 +1550,10 @@ impl FontDb {
+@@ -1547,7 +1552,12 @@ impl FontDb {
          // the script's own families, so syllables reorder and stack (#604).
          let complex = crate::needs_layout_tables(c);
          let shaping = |f: &FontFace| if complex { (!f.has_layout_tables(), crate::fallback_rank(c, &f.family)) } else { (false, 0) };
@@ -160,11 +162,13 @@ index 5048362..caf0686 100644
 +        // Emoji: the colour emoji families first.
 +        let emoji = crate::is_emoji_presentation(c);
 +        let colour = |f: &FontFace| emoji && !crate::is_color_emoji_family(&f.family);
-+        order.sort_by_key(|f| (rank(f), colour(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32));
++        order.sort_by_key(|f| {
++            (rank(f), colour(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32)
++        });
          (order.into_iter().find(|f| f.covers(c)).cloned(), faces.len())
      }
  
-@@ -1596,6 +1602,7 @@ impl FontDb {
+@@ -1596,6 +1606,7 @@ impl FontDb {
      }
  
      fn search_run(&self, chars: &[char], exclude: u32, bold: bool, italic: bool) -> Option<Arc<FontFace>> {
@@ -172,15 +176,15 @@ index 5048362..caf0686 100644
          #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
          let mut base = self.loaded_covering(chars, exclude);
          #[cfg(not(target_arch = "wasm32"))]
-@@ -1647,9 +1654,41 @@ impl FontDb {
+@@ -1647,9 +1658,41 @@ impl FontDb {
          // A complex-script character picks the families its script prefers (the lowest one: the
          // run's characters come sorted).
          let complex = chars.iter().copied().find(|c| crate::needs_layout_tables(*c));
 -        fallback_order(&faces, exclude, rtl, complex).into_iter().find(|f| chars.iter().all(|c| f.covers(*c))).cloned()
 +        let emoji = chars.iter().any(|c| crate::is_emoji_presentation(*c));
 +        fallback_order(&faces, exclude, rtl, complex, emoji).into_iter().find(|f| chars.iter().all(|c| f.covers(*c))).cloned()
-     }
- 
++    }
++
 +    /// Emoji that are in colour by default want a colour emoji font. The faces already loaded are
 +    /// often the symbol fonts (Segoe UI Symbol, Noto Emoji), which have outlines for the same code
 +    /// points and were loaded for some other symbol, so a search among the loaded faces would draw
@@ -207,8 +211,8 @@ index 5048362..caf0686 100644
 +                return;
 +            }
 +        }
-+    }
-+
+     }
+ 
 +    #[cfg(target_arch = "wasm32")]
 +    fn ensure_color_emoji(&self, _chars: &[char]) {}
 +
@@ -2312,7 +2316,7 @@ index 0000000..c5970dc
 +8	🏴󠁧󠁢󠁷󠁬󠁳󠁿	flag: Wales
 diff --git a/sources/khiankrub/crates/ui-egui/src/emoji_picker.rs b/sources/khiankrub/crates/ui-egui/src/emoji_picker.rs
 new file mode 100644
-index 0000000..5f19469
+index 0000000..7197859
 --- /dev/null
 +++ b/sources/khiankrub/crates/ui-egui/src/emoji_picker.rs
 @@ -0,0 +1,442 @@
@@ -2458,7 +2462,7 @@ index 0000000..5f19469
 +    }
 +    // Centre what was drawn: where its pixels are, not where the advance puts them.
 +    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-+    for (i, px) in rgba.chunks_exact(4).enumerate() {
++    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
 +        if px[3] > 8 {
 +            let (cx, cy) = (i % w, i / w);
 +            (x0, y0, x1, y1) = (x0.min(cx), y0.min(cy), x1.max(cx), y1.max(cy));
@@ -2792,7 +2796,7 @@ index 4138dfd..2e4eac4 100644
          return;
      }
 diff --git a/sources/khiankrub/crates/ui-egui/src/lib.rs b/sources/khiankrub/crates/ui-egui/src/lib.rs
-index 312a31f..5c2e018 100644
+index 312a31f..a6fb701 100644
 --- a/sources/khiankrub/crates/ui-egui/src/lib.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/lib.rs
 @@ -34,6 +34,7 @@ pub mod content_controls;
@@ -2803,16 +2807,16 @@ index 312a31f..5c2e018 100644
  pub mod desktop_theme;
  pub mod dialogs;
  pub mod dialogs_bullet;
-@@ -51,6 +52,7 @@ pub mod dialogs_review;
- pub mod dialogs_ribbon;
- pub mod dialogs_smart_art;
- pub mod dialogs_style;
-+pub mod emoji_picker;
+@@ -54,6 +55,7 @@ pub mod dialogs_style;
  pub mod dialogs_table_style;
  pub mod dialogs_templates;
  pub mod drag_readout;
++pub mod emoji_picker;
+ pub mod equation_tab;
+ /// The built-in file browser, for desktops without a system file dialog (#576).
+ #[cfg(not(target_arch = "wasm32"))]
 diff --git a/sources/khiankrub/crates/ui-egui/src/ribbon.rs b/sources/khiankrub/crates/ui-egui/src/ribbon.rs
-index 1a22e7f..78d039c 100644
+index 1a22e7f..a3cd3b4 100644
 --- a/sources/khiankrub/crates/ui-egui/src/ribbon.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/ribbon.rs
 @@ -459,6 +459,8 @@ pub(crate) fn line_keys(tab: &str) -> &'static [&'static str] {
@@ -2838,7 +2842,7 @@ index 1a22e7f..78d039c 100644
 +            true,
 +            "insert.emoji",
 +            egui::PopupCloseBehavior::CloseOnClickOutside,
-+            |ui, app| crate::emoji_picker::menu(ui, app),
++            crate::emoji_picker::menu,
 +        );
      });
  }

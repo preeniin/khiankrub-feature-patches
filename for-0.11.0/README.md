@@ -60,10 +60,12 @@ Bug: clicking text (or selecting an object) near the top or bottom edge of the w
 without the pointer moving. A click runs `caret.set`, which asked the canvas to follow the caret with a
 60 px margin. Now after a click only a caret that is really off screen scrolls into view, and selecting
 an object by click no longer follows the object's anchor. Files: `canvas.rs`, `objects.rs`.
-**No regression test** (the headless harness did not reproduce the edge case); it was checked by hand in
-the running window of our fork only.
+Test `clicking_text_near_the_window_edge_does_not_scroll_the_view` (egui_kittest) clicks 6 px above the bottom
+edge of the view: without the change the view scrolls by about 58 px, with it by 0. Selecting an object by
+click (the `objects.rs` part) has no test.
 บั๊ก: คลิกข้อความหรือเลือกวัตถุใกล้ขอบบน/ล่างของหน้าต่างแล้วหน้าจอเลื่อนเองทั้งที่เมาส์ไม่ขยับ ตอนนี้เลื่อนเฉพาะเมื่อ caret อยู่นอกจอจริง
-**ไม่มีเทสต์** (เครื่องทดสอบแบบไม่มีหน้าต่างจำลองกรณีนี้ไม่ได้) ลองด้วยมือเฉพาะในโปรแกรมของ fork เรา
+มีเทสต์ `clicking_text_near_the_window_edge_does_not_scroll_the_view`: ถ้าไม่มีการแก้ หน้าจอเลื่อนเอง ~58 px ถ้ามีการแก้เลื่อน 0
+(ส่วนเลือกวัตถุด้วยการคลิกใน `objects.rs` ยังไม่มีเทสต์)
 
 ### 0005 Insert › Emoji / แทรกอิโมจิ (สี)
 Insert › Symbols › Emoji opens a picker: a search box, the emoji used last, a tab per group, the grid.
@@ -83,7 +85,10 @@ were laid out (so it is what is on the page whatever made it): gaps between para
 their size), the baseline-to-baseline distance (blue bracket), the room above and below a line (pale blue),
 a colour key, and the line spacing multiple / font / size on each paragraph. Off at every start (not saved).
 Command `ui.spacingGuides`. New `spacing_guides.rs` (with tests), one paint call in the canvas.
+**Known rough edge:** in tables and in tightly spaced lists the size labels on the left can overlap each other
+(seen in a screenshot of the sample document); the labels are not spread apart there.
 ปุ่ม มุมมอง › แสดง › Spacing Guides วาดบนหน้ากระดาษให้เห็นว่าย่อหน้า/บรรทัดห่างกันเท่าไร วัดจากผลจัดหน้าจริง ปิดทุกครั้งที่เปิดโปรแกรม
+**ข้อบกพร่องที่รู้อยู่:** ในตารางและรายการที่บรรทัดชิดกัน ป้ายตัวเลขด้านซ้ายซ้อนทับกันได้ (เห็นในภาพเอกสารตัวอย่าง) ยังไม่ได้จัดให้ห่างกัน
 
 ### 0007 Picture pane menu icons / ไอคอนในเมนูแผงรูป (needs 0005)
 The Corrections, Color, Transparency and Group menus of the Picture pane show an icon on each choice, like
@@ -102,7 +107,10 @@ the Wrap Text, Rotate, Styles and Border menus. Original artwork drawn in code o
 - The right-click menu's Paste Options row is the same row, now with Picture.
 New `paste_options.rs` (tests included); hooks in `WordApp::run`, the canvas, `system_clipboard.rs` and the
 Options page. A copy counts as "from this program" when the system clipboard still holds the text of the
-session's own copy. `ui_shot` accepts a `clipboard` on its first line to fake the system clipboard.
+session's own copy; the two texts are compared with CRLF read as LF, because Windows returns a copy's text with
+CRLF line ends (test `a_clipboard_with_crlf_line_ends_is_still_our_own_copy`; the first upload of this folder
+lacked that and a copy with line breaks was taken for another program's on Windows). `ui_shot` accepts a
+`clipboard` on its first line to fake the system clipboard.
 หลังวางมีปุ่ม `(Ctrl)` เลือกวิธีวาง (คงรูปแบบต้นฉบับ/ผสาน/รูปภาพ/ข้อความล้วน/ตั้งค่าเริ่มต้น) การวางเฉพาะรูป (Copy Image
 จากเบราว์เซอร์) จะวางเป็นรูป ตั้งค่าเริ่มต้นได้ใน File › Options › Advanced
 
@@ -123,25 +131,61 @@ fails without the change and passes with it.
 
 ## Checked / ผลตรวจ
 
-- All ten applied in order with `git am -3` on a clean checkout of `879ccd7` and give the same tree as our
-  working branch. `cargo check --workspace --tests` passes on that base. Tests run on that base (not the whole
-  workspace): `wordcraft-layout` all 382 pass (with 0010's new test; it fails without the fix), `wordcraft-pdf`
-  45, `wordcraft-render` the 5 new downscale tests, `wordcraft-engine` the new underline-colour, emoji and
-  print tests (1 + 1 + 6), and in `wordcraft-ui-egui --lib` the 49 tests whose names match `mint_theme`,
-  `spacing_guides`, `emoji`, `picture_icons`, `paste_options`, `print_page`, `system_clipboard`: all pass.
-  The whole-workspace test run (`cargo test --workspace`; app 54, engine 853, ui-egui 745 passed) was done in
-  our fork with these changes on top of 0.11.0, not on the plain base. Not run: `cargo clippy`, `cargo xtask ci`.
-  ใส่ทั้งสิบไฟล์ตามลำดับด้วย `git am -3` บน `879ccd7` ที่สะอาด ได้ต้นไม้เดียวกับ branch งานของเรา `cargo check --workspace --tests`
-  ผ่าน; เทสต์บนฐานนั้น (ไม่ใช่ทั้ง workspace): layout ผ่านหมด 382 (รวมเทสต์ใหม่ของ 0010 ซึ่งล้มถ้าไม่มีการแก้), pdf 45, render
-  เทสต์ย่อภาพใหม่ 5, engine เทสต์ใหม่ (underline color, emoji, print) และ ui-egui 49 ตัวที่ชื่อตรงกับฟีเจอร์ในชุด ผ่านหมด
-  เทสต์ทั้ง workspace (app 54 / engine 853 / ui-egui 745 ผ่าน) ทำใน fork ของเราที่มีการแก้เหล่านี้บน 0.11.0 ไม่ใช่บนฐานล้วน
-  **ยังไม่ได้รัน** `cargo clippy` และ `cargo xtask ci`
-- **Not checked / ยังไม่ได้ตรวจ:** the series was **not launched as a running app on plain 0.11.0** (the UI
-  patches were developed and checked in our fork); Paste Options with a real system clipboard and the Mint theme on
-  every page; macOS and Linux were not built; the emoji picker was only seen with Windows' colour emoji font;
-  0004 and 0010 were not tried by hand on this exact base (0004 has no test; 0010 has one).
-  ยังไม่ได้เปิดโปรแกรมที่ build จาก 0.11.0 ล้วนๆ ดูด้วยตา (พัฒนาและตรวจใน fork ของเราเท่านั้น) ยังไม่ได้ลอง Paste Options กับคลิปบอร์ดจริงของระบบ,
-  macOS/Linux ยังไม่ได้ build, อิโมจิดูเฉพาะฟอนต์อิโมจิสีของ Windows
+All of this was run on plain `879ccd7` with the ten patches applied (a clean `git am -3`, same tree as our
+working branch), on Windows 11, Rust 1.99.
+ทั้งหมดรันบน `879ccd7` ล้วนๆ ที่ใส่ 10 แพตช์ (`git am -3` สะอาด ต้นไม้เดียวกับ branch งานของเรา) บน Windows 11, Rust 1.99
+
+**Project gates (`cargo xtask ci` run step by step) / ด่านตรวจของโปรเจกต์**
+- `cargo fmt --all -- --check`: passes, and every single patch is formatted on its own. (Plain `main` passes it too.)
+- `cargo clippy --workspace --all-targets -- -D warnings`: the patches add **no** clippy error (9 found in a first
+  pass were fixed). It still fails on errors that are already in plain `main` and are not ours: unused imports in
+  `xtask/src/stats.rs`, an unused function `names` in `crates/mcp/tests/automation_roots.rs`, and a redundant
+  borrow in `crates/ui-egui/src/print_page.rs`; with those three silenced, the rest is clean.
+- `cargo xtask assets` (all 140 asset files attributed), `cargo xtask layers` (no layering violation) and
+  `cargo xtask wasm` (all 19 wasm-safe crates, `wordcraft-ui-egui` included): pass.
+- `cargo test --workspace --no-fail-fast`: 3555 passed, 5 failed. The same 5 fail on plain `main` on this
+  machine (checked there): `hunspell::tests::reads_are_bounded_and_regular_files_only` (Windows error text) and
+  four `ui-egui` font tests (`the_most_seen_parts_are_in_thai`, `thai_heading_text_has_glyphs`,
+  `interface_symbols_have_glyphs`, `big_button_label_lines_fit_their_slot`; the cause was not investigated).
+  So the patches add no failure.
+- New tests fail without their change and pass with it: 0004 (view scrolled ~58 px without the change, 0 with
+  it), 0008 (an own copy with CRLF text), 0010. The other patches carry tests for what they add (see each entry).
+
+**Other platforms / แพลตฟอร์มอื่น**
+- `cargo check` (type-check only: not linked, not run) of `wordcraft-ui-egui` and, with `--tests`, of
+  `wordcraft-ui-egui`, `-layout`, `-engine`, `-pdf`, `-render` and `-fonts`, for `x86_64-unknown-linux-gnu` and
+  `aarch64-apple-darwin`: pass. Nothing was built into an app, linked or run on Linux or macOS.
+
+**Looked at in the app / ดูในโปรแกรมจริง**
+- Built `wordcraft` from plain `main` + the series and looked at headless screenshots (`ui_shot`) of: the Mint theme
+  (band, tabs, ink), the Insert › Emoji picker (colour emoji, search box, group tabs), Spacing Guides, the File ›
+  Print page with its "Pages per sheet" row inside the maintainer's layout, the Picture pane (its menus were not
+  opened, so the new menu icons themselves were only tested, not seen), and the Paste Options button after pasting rich text and after an image-only paste.
+- Ran that app for real and pasted from the **real Windows clipboard** (set by a script as a browser would:
+  bitmap + CF_HTML `<img>`, and CF_HTML bold text + plain text): the image-only copy pasted as a picture, the
+  rich text pasted with its bold, the `(Ctrl)` button opened the Paste Options menu (Picture greyed when the
+  clipboard has no picture), and Keep Text Only undid the paste and pasted plain text once.
+- The Ctrl+V key was sent through the control channel (a synthetic key event, not the real keyboard): it pasted
+  **twice**, on plain `main` as well as with the series, so that is not from these patches (the ribbon Paste
+  button pastes once). Real keyboard Ctrl+V was not tried.
+
+**Not checked / ยังไม่ได้ตรวจ**
+- Real keyboard Ctrl+V (see above); Paste Options with Excel tables, LINE or Chrome images (only a script-made clipboard).
+- The Corrections / Color / Transparency / Group menus of the Picture pane opened with their new icons (0007: unit tests only).
+- The PDF produced with "Pages per sheet" was not opened in a viewer (it has unit tests; the Print page row was seen).
+- Clicking an emoji into the document with the mouse in the running app (there is a test for it, and the picker was seen).
+- 0004 and 0010 by hand in a running window of plain `main`; the object-click part of 0004 has no test.
+- The Mint theme on every page and dialog; the spacing-label overlap noted under 0006.
+- Anything on macOS or Linux beyond the type-check above.
+ยังไม่ได้ลอง: Ctrl+V ด้วยคีย์บอร์ดจริง, Paste Options กับตาราง Excel/รูปจาก LINE/Chrome, เปิดไฟล์ PDF ของ Pages per sheet ดู,
+คลิกเลือกอิโมจิลงเอกสารด้วยเมาส์ในโปรแกรมจริง, 0004/0010 ด้วยมือบน `main` ล้วน, ธีม Mint ครบทุกหน้า/ไดอะล็อก,
+และทุกอย่างบน macOS/Linux นอกจาก type-check
+
+**Revision note / บันทึกการแก้:** the first upload of this folder (commit `8bc1712`) had a bug in 0008 (the
+own-copy comparison, see above), patches that were not `cargo fmt` clean and 9 clippy errors, and 0004 had no test.
+This revision fixes all of them; if you already took the first upload, take these files instead.
+ชุดที่อัปครั้งแรก (commit `8bc1712`) มีบั๊กใน 0008 (เปรียบเทียบสำเนาของตัวเอง) โค้ดที่ยังไม่ผ่าน `cargo fmt` และ clippy 9 จุด และ 0004 ไม่มีเทสต์
+ฉบับนี้แก้แล้วทั้งหมด ถ้าเคยเอาชุดแรกไปแล้วให้ใช้ไฟล์ชุดนี้แทน
 
 ## Not in this set / ที่ไม่ได้อยู่ในชุดนี้
 

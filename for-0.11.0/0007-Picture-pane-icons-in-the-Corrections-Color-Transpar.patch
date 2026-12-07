@@ -1,4 +1,4 @@
-From ea9414e3358ab16d239b476067d47fb574b5ec96 Mon Sep 17 00:00:00 2001
+From 0892af16c4209c3e90673860e5b4169770a91f36 Mon Sep 17 00:00:00 2001
 From: KhianKrub Plus <noreply@example.invalid>
 Date: Mon, 7 Dec 2026 19:47:09 +0700
 Subject: [PATCH 07/10] Picture pane: icons in the Corrections, Color,
@@ -42,17 +42,17 @@ index 38425a1..69eeb5a 100644
      if !size.is_finite() || size <= 0.5 || !r.center().is_finite() {
          return matches!(name, "emoji" | "spacingGuides");
 diff --git a/sources/khiankrub/crates/ui-egui/src/lib.rs b/sources/khiankrub/crates/ui-egui/src/lib.rs
-index 4645132..dc1ad4b 100644
+index 7479a47..a3746dd 100644
 --- a/sources/khiankrub/crates/ui-egui/src/lib.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/lib.rs
-@@ -80,6 +80,7 @@ pub mod number_text;
- pub mod numfield;
- pub mod object_pane;
- pub mod objects;
-+pub mod picture_icons;
+@@ -83,6 +83,7 @@ pub mod objects;
  pub mod options;
  pub mod panes;
  pub mod paste_picture;
++pub mod picture_icons;
+ pub mod pointer;
+ pub mod previews;
+ pub mod print_page;
 diff --git a/sources/khiankrub/crates/ui-egui/src/object_pane.rs b/sources/khiankrub/crates/ui-egui/src/object_pane.rs
 index f14330d..b78cd43 100644
 --- a/sources/khiankrub/crates/ui-egui/src/object_pane.rs

@@ -1,4 +1,4 @@
-From 732247541d1de7b8a8cd5d87158a2bb98612f593 Mon Sep 17 00:00:00 2001
+From 48978b1fa75043df888b1657c18e613a1d641612 Mon Sep 17 00:00:00 2001
 From: KhianKrub Plus <noreply@example.invalid>
 Date: Mon, 7 Dec 2026 19:47:09 +0700
 Subject: [PATCH 08/10] Paste Options: a (Ctrl) button after a paste, Picture
@@ -24,20 +24,24 @@ other ways), the canvas, `system_clipboard.rs` and the Options page. A copy is
 session's own copy. `ui_shot` accepts a `clipboard` on its first line to fake the
 system clipboard.
 
+The check that the system clipboard still holds the session's own copy reads CRLF
+as LF, since Windows returns the text with CRLF line ends. Test:
+a_clipboard_with_crlf_line_ends_is_still_our_own_copy.
+
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 ---
- .../crates/ui-egui/examples/ui_shot.rs        |  23 +-
- .../khiankrub/crates/ui-egui/src/canvas.rs    |  63 +-
+ .../crates/ui-egui/examples/ui_shot.rs        |  22 +-
+ .../khiankrub/crates/ui-egui/src/canvas.rs    |  58 +-
  .../khiankrub/crates/ui-egui/src/i18n/th.tsv  |   9 +
  sources/khiankrub/crates/ui-egui/src/lib.rs   |  26 +
  .../khiankrub/crates/ui-egui/src/options.rs   |   1 +
- .../crates/ui-egui/src/paste_options.rs       | 894 ++++++++++++++++++
+ .../crates/ui-egui/src/paste_options.rs       | 913 ++++++++++++++++++
  .../crates/ui-egui/src/system_clipboard.rs    |  13 +
- 7 files changed, 995 insertions(+), 34 deletions(-)
+ 7 files changed, 1008 insertions(+), 34 deletions(-)
  create mode 100644 sources/khiankrub/crates/ui-egui/src/paste_options.rs
 
 diff --git a/sources/khiankrub/crates/ui-egui/examples/ui_shot.rs b/sources/khiankrub/crates/ui-egui/examples/ui_shot.rs
-index 3d4869e..d0022de 100644
+index 3d4869e..a039b8c 100644
 --- a/sources/khiankrub/crates/ui-egui/examples/ui_shot.rs
 +++ b/sources/khiankrub/crates/ui-egui/examples/ui_shot.rs
 @@ -20,8 +20,9 @@
@@ -52,7 +56,7 @@ index 3d4869e..d0022de 100644
  
  use wordcraft_engine::Session;
  use wordcraft_ui_egui::{ControlRequest, Services, WordApp};
-@@ -55,6 +56,24 @@ fn main() {
+@@ -55,6 +56,23 @@ fn main() {
      if lines.first().is_some_and(|l| l.get("printHook").is_some()) {
          app.services.print = Some(Box::new(|_| Ok(())));
      }
@@ -69,16 +73,15 @@ index 3d4869e..d0022de 100644
 +        if c.get("picture").is_some() {
 +            let (w, h) = (96usize, 60usize);
 +            let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(60 + (i % w) * 150 / w) as u8, (120 + (i / w) * 100 / h) as u8, 210, 255]).collect();
-+            app.services.clipboard_picture = Some(Box::new(move || {
-+                Some(wordcraft_ui_egui::paste_picture::ClipboardPicture::Pixels { width: w, height: h, rgba: rgba.clone() })
-+            }));
++            app.services.clipboard_picture =
++                Some(Box::new(move || Some(wordcraft_ui_egui::paste_picture::ClipboardPicture::Pixels { width: w, height: h, rgba: rgba.clone() })));
 +        }
 +    }
      if thai {
          app.session.set_thai_defaults(true);
      }
 diff --git a/sources/khiankrub/crates/ui-egui/src/canvas.rs b/sources/khiankrub/crates/ui-egui/src/canvas.rs
-index 6318d8a..2960622 100644
+index fc0e5ca..95aa383 100644
 --- a/sources/khiankrub/crates/ui-egui/src/canvas.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/canvas.rs
 @@ -1074,6 +1074,8 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
@@ -112,18 +115,13 @@ index 6318d8a..2960622 100644
      let t = crate::theme::Tokens::get(ui.ctx());
      let on = crate::widgets::enabled(app, "edit.paste");
      ui.horizontal(|ui| {
-@@ -3454,39 +3459,33 @@ fn paste_options(app: &mut WordApp, ui: &mut Ui) {
+@@ -3454,39 +3459,28 @@ fn paste_options(app: &mut WordApp, ui: &mut Ui) {
          let color = if on { t.text } else { t.text_disabled };
          ui.label(egui::RichText::new(tl!("Paste Options:")).strong().color(color));
      });
 +    let ctx = ui.ctx().clone();
 +    let picture = on && crate::paste_options::may_hold_picture(app, &ctx) && crate::widgets::enabled(app, "edit.pasteSpecial");
-+    let enabled = [
-+        on,
-+        on && crate::widgets::enabled(app, "edit.pasteMerge"),
-+        picture,
-+        on && crate::widgets::enabled(app, "edit.pasteText"),
-+    ];
++    let enabled = [on, on && crate::widgets::enabled(app, "edit.pasteMerge"), picture, on && crate::widgets::enabled(app, "edit.pasteText")];
 +    let mut clicked = None;
      ui.horizontal(|ui| {
          ui.add_space(26.0);
@@ -194,17 +192,17 @@ index 59297f5..4c901eb 100644
 +	The clipboard no longer has a picture.	คลิปบอร์ดไม่มีรูปภาพแล้ว
 +	The clipboard has no text to paste.	คลิปบอร์ดไม่มีข้อความให้วาง
 diff --git a/sources/khiankrub/crates/ui-egui/src/lib.rs b/sources/khiankrub/crates/ui-egui/src/lib.rs
-index dc1ad4b..83f100c 100644
+index a3746dd..fe355b7 100644
 --- a/sources/khiankrub/crates/ui-egui/src/lib.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/lib.rs
-@@ -83,6 +83,7 @@ pub mod objects;
- pub mod picture_icons;
+@@ -82,6 +82,7 @@ pub mod object_pane;
+ pub mod objects;
  pub mod options;
  pub mod panes;
 +pub mod paste_options;
  pub mod paste_picture;
+ pub mod picture_icons;
  pub mod pointer;
- pub mod previews;
 @@ -463,6 +464,11 @@ pub struct UiState {
      /// File › Options › Advanced › Editing: moving a picture or shape snaps it to alignment
      /// guides (on by default; Alt moves freely).
@@ -273,23 +271,23 @@ index dc1ad4b..83f100c 100644
          // here replaces it with text), so it wins (#45).
          if id == "edit.paste"
 diff --git a/sources/khiankrub/crates/ui-egui/src/options.rs b/sources/khiankrub/crates/ui-egui/src/options.rs
-index b61d465..8e1367d 100644
+index b61d465..aa5a8c7 100644
 --- a/sources/khiankrub/crates/ui-egui/src/options.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/options.rs
 @@ -781,6 +781,7 @@ fn advanced(app: &mut WordApp, ui: &mut Ui) {
              |app, v| run(app, "ui.alignmentGuides", json!({"value": v})),
          );
      });
-+    rows::group(ui, app, tl!("Cut, copy and paste"), None, |r, app| crate::paste_options::options_rows(r, app));
++    rows::group(ui, app, tl!("Cut, copy and paste"), None, crate::paste_options::options_rows);
      rows::group(ui, app, tl!("Fonts"), None, |r, app| {
          r.switch(app, tl!("Tell me where to get a document's missing fonts"), "", app.ui.font_download_notice, |app, v| {
              app.ui.font_download_notice = v
 diff --git a/sources/khiankrub/crates/ui-egui/src/paste_options.rs b/sources/khiankrub/crates/ui-egui/src/paste_options.rs
 new file mode 100644
-index 0000000..c157ff0
+index 0000000..7e673c5
 --- /dev/null
 +++ b/sources/khiankrub/crates/ui-egui/src/paste_options.rs
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,913 @@
 +//! Paste Options: pasting a picture used to take a right-click, Paste Special, Picture; this is the
 +//! paste options row after a paste, as Word has it.
 +//!
@@ -445,11 +443,8 @@ index 0000000..c157ff0
 +        .filter(|t| !t.is_empty());
 +    let Some(text) = text else { return id };
 +    // Our own copy while the system clipboard still holds its text.
-+    let same = |a: &str, b: &str| a.replace("
-+", "
-+") == b.replace("
-+", "
-+");
++    // (Windows gives the text back with CRLF line ends; the session's copy has LF.)
++    let same = |a: &str, b: &str| a.replace("\r\n", "\n") == b.replace("\r\n", "\n");
 +    let own = app.session.clipboard.is_some() && same(&text, &app.session.clipboard_text);
 +    match if own { app.ui.paste_same.as_str() } else { app.ui.paste_other.as_str() } {
 +        "merge" => "edit.pasteMerge",
@@ -1108,6 +1103,28 @@ index 0000000..c157ff0
 +        let mut p = app_with(Services { clipboard_picture: rich_services().clipboard_picture, ..Default::default() });
 +        p.ui.paste_other = "text".into();
 +        assert_eq!(default_id(&p, "edit.paste", &json!({})), "edit.paste");
++    }
++
++    /// Windows puts a copy's text on the system clipboard with CRLF line ends; the session's own
++    /// copy has LF. It is still our own copy, so the "within this program" setting applies.
++    #[test]
++    fn a_clipboard_with_crlf_line_ends_is_still_our_own_copy() {
++        let copy_then_paste_settings = |on_clipboard: &'static str| {
++            let mut a = app_with(Services { clipboard_text: Some(Box::new(move || Some(on_clipboard.into()))), ..Default::default() });
++            a.session.run("text.insert", &json!({"text": "one\ntwo"})).unwrap();
++            a.session.run("select.all", &json!({})).unwrap();
++            a.session.run("edit.copy", &json!({})).unwrap();
++            a.ui.paste_same = "text".into();
++            a
++        };
++        let a = copy_then_paste_settings("one\r\ntwo");
++        assert_eq!(a.session.clipboard_text, "one\ntwo", "the session's own copy has LF line ends");
++        assert_eq!(default_id(&a, "edit.paste", &json!({})), "edit.pasteText", "CRLF text of our own copy is ours");
++        let same_lf = copy_then_paste_settings("one\ntwo");
++        assert_eq!(default_id(&same_lf, "edit.paste", &json!({})), "edit.pasteText");
++        // Text that is not the copy's is from another program: its setting (Keep Source) applies.
++        let other = copy_then_paste_settings("something\r\nelse");
++        assert_eq!(default_id(&other, "edit.paste", &json!({})), "edit.paste");
 +    }
 +
 +    /// The settings survive a restart and an older settings file leaves them at Keep Source.

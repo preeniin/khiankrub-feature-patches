@@ -1,4 +1,4 @@
-From 98a57b79ed61f27ade12b69d662343cdd07a9c44 Mon Sep 17 00:00:00 2001
+From bb408aef687d12f0b432ee90449a04c85ad9425b Mon Sep 17 00:00:00 2001
 From: KhianKrub Plus <noreply@example.invalid>
 Date: Mon, 7 Dec 2026 19:47:08 +0700
 Subject: [PATCH 04/10] Clicking text or an object no longer scrolls the view
@@ -7,14 +7,18 @@ A click runs caret.set, which asked the canvas to follow the caret with a 60 px 
 so a click near the window edge scrolled. After a click only a caret that is really off
 screen scrolls into view; selecting an object by click no longer follows its anchor.
 
+Test: clicking_text_near_the_window_edge_does_not_scroll_the_view clicks 6 px above the
+bottom edge of the view: without the change the view scrolls by about 58 px, with it
+by 0. Selecting an object by click has no test.
+
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 ---
- sources/khiankrub/crates/ui-egui/src/canvas.rs  | 7 ++++++-
- sources/khiankrub/crates/ui-egui/src/objects.rs | 4 ++++
- 2 files changed, 10 insertions(+), 1 deletion(-)
+ .../khiankrub/crates/ui-egui/src/canvas.rs    | 41 ++++++++++++++++++-
+ .../khiankrub/crates/ui-egui/src/objects.rs   |  4 ++
+ 2 files changed, 44 insertions(+), 1 deletion(-)
 
 diff --git a/sources/khiankrub/crates/ui-egui/src/canvas.rs b/sources/khiankrub/crates/ui-egui/src/canvas.rs
-index a7a8e70..ca56345 100644
+index a7a8e70..6094894 100644
 --- a/sources/khiankrub/crates/ui-egui/src/canvas.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/canvas.rs
 @@ -1200,7 +1200,9 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
@@ -38,6 +42,47 @@ index a7a8e70..ca56345 100644
          app.session.page_hint = page;
          app.canvas.dragging = true;
          // Format painter applies on mouse up.
+@@ -5594,6 +5599,40 @@ mod tests {
+         assert_eq!(offset(&h), released, "letting go after a drag stops it");
+     }
+ 
++    /// A click near the bottom edge of the window used to scroll the view although the pointer
++    /// hadn't moved: the click's `caret.set` asked the canvas to follow the caret with a 60 px
++    /// margin. The caret is already on screen, so the view stays where it is.
++    #[test]
++    fn clicking_text_near_the_window_edge_does_not_scroll_the_view() {
++        let text = vec!["A line of text in a long document."; 400].join("\n");
++        let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&text)), Default::default());
++        let mut h: H = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
++            |ui, app: &mut WordApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx);
++                app.ui(ui);
++            },
++            a,
++        );
++        h.run_steps(6);
++        let view = h.state().canvas.viewport.expect("the canvas is shown");
++        let page = h.state().canvas.page_rects.first().copied().expect("a page is shown");
++        let offset = |h: &H| h.state().canvas.scroll_offset.y;
++        let (before, caret) = (offset(&h), h.state().session.sel.clone());
++
++        // 6 px above the bottom edge of the view, over the first page's text.
++        let at = Pos2::new(page.min.x + 120.0, view.max.y - 6.0);
++        h.event(egui::Event::PointerMoved(at));
++        h.step();
++        for pressed in [true, false] {
++            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
++            h.step();
++        }
++        h.run_steps(8);
++        assert_ne!(h.state().session.sel, caret, "the click put the caret in the line under the pointer");
++        assert!((offset(&h) - before).abs() < 0.5, "the view didn't move: {before} -> {}", offset(&h));
++    }
++
+     /// A right-click at `at`, the button pressed and released a frame apart.
+     fn right_click(h: &mut H, at: Pos2) {
+         h.event(egui::Event::PointerMoved(at));
 diff --git a/sources/khiankrub/crates/ui-egui/src/objects.rs b/sources/khiankrub/crates/ui-egui/src/objects.rs
 index a293388..3e1aa8c 100644
 --- a/sources/khiankrub/crates/ui-egui/src/objects.rs

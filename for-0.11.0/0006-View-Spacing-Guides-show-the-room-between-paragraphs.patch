@@ -1,4 +1,4 @@
-From 08d49ef7028190dc759750edb730299985f1786d Mon Sep 17 00:00:00 2001
+From 01819ffdf613c51fcfc676c367474dc428ed4e94 Mon Sep 17 00:00:00 2001
 From: KhianKrub Plus <noreply@example.invalid>
 Date: Mon, 7 Dec 2026 19:47:08 +0700
 Subject: [PATCH 06/10] View > Spacing Guides: show the room between paragraphs
@@ -28,13 +28,13 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  .../crates/ui-egui/src/custom_icons.rs        |  29 +-
  .../khiankrub/crates/ui-egui/src/i18n/th.tsv  |   6 +
  sources/khiankrub/crates/ui-egui/src/lib.rs   |  12 +
- .../khiankrub/crates/ui-egui/src/ribbon.rs    |   3 +
- .../crates/ui-egui/src/spacing_guides.rs      | 457 ++++++++++++++++++
- 6 files changed, 507 insertions(+), 1 deletion(-)
+ .../khiankrub/crates/ui-egui/src/ribbon.rs    |  12 +
+ .../crates/ui-egui/src/spacing_guides.rs      | 463 ++++++++++++++++++
+ 6 files changed, 522 insertions(+), 1 deletion(-)
  create mode 100644 sources/khiankrub/crates/ui-egui/src/spacing_guides.rs
 
 diff --git a/sources/khiankrub/crates/ui-egui/src/canvas.rs b/sources/khiankrub/crates/ui-egui/src/canvas.rs
-index ca56345..6318d8a 100644
+index 6094894..fc0e5ca 100644
 --- a/sources/khiankrub/crates/ui-egui/src/canvas.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/canvas.rs
 @@ -1747,6 +1747,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
@@ -122,7 +122,7 @@ index 05e6887..59297f5 100644
 +	Baseline to baseline	เส้นฐานถึงเส้นฐาน
 +	{n} lines	{n} เท่า
 diff --git a/sources/khiankrub/crates/ui-egui/src/lib.rs b/sources/khiankrub/crates/ui-egui/src/lib.rs
-index 5c2e018..4645132 100644
+index a6fb701..7479a47 100644
 --- a/sources/khiankrub/crates/ui-egui/src/lib.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/lib.rs
 @@ -94,6 +94,7 @@ pub mod ribbon;
@@ -166,7 +166,7 @@ index 5c2e018..4645132 100644
                  // `light`, `dark`, `mint` or `system` (follow the OS appearance); no value reads it.
                  if let Some(v) = s("value") {
 diff --git a/sources/khiankrub/crates/ui-egui/src/ribbon.rs b/sources/khiankrub/crates/ui-egui/src/ribbon.rs
-index 78d039c..5bf8962 100644
+index a3cd3b4..11b1083 100644
 --- a/sources/khiankrub/crates/ui-egui/src/ribbon.rs
 +++ b/sources/khiankrub/crates/ui-egui/src/ribbon.rs
 @@ -576,6 +576,7 @@ pub(crate) fn line_keys(tab: &str) -> &'static [&'static str] {
@@ -177,21 +177,30 @@ index 78d039c..5bf8962 100644
              "view.textBoundaries",
              "zoom",
              // 100% right after Zoom (owner, 2026-12-07), then Zoom Out and Zoom In.
-@@ -3099,6 +3100,8 @@ fn view(app: &mut WordApp, ui: &mut Ui) {
+@@ -3099,6 +3100,17 @@ fn view(app: &mut WordApp, ui: &mut Ui) {
                      ruler_menu(ui, app);
                  });
                  small(ui, app, "gridlines", Some("Gridlines"), "Gridlines", "view.gridlines", json!({}), v.gridlines);
 +                // The gaps between paragraphs and lines, over the pages (`crate::spacing_guides`).
-+                small(ui, app, "spacingGuides", Some("Spacing Guides"), "Show or hide line and paragraph spacing", "ui.spacingGuides", json!({}), app.ui.show_spacing);
++                small(
++                    ui,
++                    app,
++                    "spacingGuides",
++                    Some("Spacing Guides"),
++                    "Show or hide line and paragraph spacing",
++                    "ui.spacingGuides",
++                    json!({}),
++                    app.ui.show_spacing,
++                );
              });
              ui.add_space(crate::widgets::ROW_GAP);
              crate::widgets::hrow(ui, |ui| {
 diff --git a/sources/khiankrub/crates/ui-egui/src/spacing_guides.rs b/sources/khiankrub/crates/ui-egui/src/spacing_guides.rs
 new file mode 100644
-index 0000000..601cf17
+index 0000000..ec8debe
 --- /dev/null
 +++ b/sources/khiankrub/crates/ui-egui/src/spacing_guides.rs
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,463 @@
 +//! View › Show › Spacing Guides.
 +//!
 +//! One button shows, over the pages, how far apart things are:
@@ -202,6 +211,7 @@ index 0000000..601cf17
 +//!   the text's size (so also on a paragraph of one line, and where the line spacing is above 1 the
 +//!   room is bigger). Between lines of one paragraph the two bands of neighbouring lines make one;
 +//!   its size is on the first line of each paragraph, on the left, joined to its band.
++//!
 +//! The sizes are measured from where the lines were laid out, so they are what is on the page
 +//! whatever made them (space before and after, line spacing, a style's contextual spacing).
 +//! Pressing the button again hides them. Like the distances beside a picture being moved, they are
@@ -254,7 +264,10 @@ index 0000000..601cf17
 +
 +/// The biggest text on `line` of `para`.
 +fn dominant<'a>(para: &'a wordcraft_layout::ParaLayout, line: &wordcraft_layout::para::Line) -> Option<&'a wordcraft_layout::para::StyleRun> {
-+    (line.c0..line.c1).filter_map(|c| para.clusters.get(c)).filter_map(|cl| para.styles.get(cl.style as usize)).max_by(|a, b| a.size.total_cmp(&b.size))
++    (line.c0..line.c1)
++        .filter_map(|c| para.clusters.get(c))
++        .filter_map(|cl| para.styles.get(cl.style as usize))
++        .max_by(|a, b| a.size.total_cmp(&b.size))
 +}
 +
 +/// The room above and below the baseline of text `style` that a box of its size takes (the font's
@@ -448,11 +461,7 @@ index 0000000..601cf17
 +/// more than that): `gap 5.3 pt - 1.00 lines` and under it `TH Sarabun New 16`, so a size is read
 +/// with the setting and the font that made it.
 +fn room_text(l: &RoomLabel, decimal: char) -> String {
-+    let head = format!(
-+        "{} \u{B7} {}",
-+        gap_text(l.room, decimal),
-+        spacing_in(l.spacing, decimal, tl!("{n} lines"), tl!("Exactly"), tl!("At least"))
-+    );
++    let head = format!("{} \u{B7} {}", gap_text(l.room, decimal), spacing_in(l.spacing, decimal, tl!("{n} lines"), tl!("Exactly"), tl!("At least")));
 +    if l.font.is_empty() { head } else { format!("{head}\n{} {}", l.font, plain(l.size, decimal)) }
 +}
 +
@@ -466,7 +475,13 @@ index 0000000..601cf17
 +    let size = vec2(26.0 + text_w + 8.0, row_h * rows.len() as f32 + 8.0);
 +    let min = pos2(keep.max.x - size.x - 24.0, keep.max.y - size.y - 12.0);
 +    let rect = Rect::from_min_size(min.max(keep.min), size);
-+    painter.rect(rect, egui::CornerRadius::same(4), Color32::from_rgba_unmultiplied(255, 255, 255, 238), Stroke::new(1.0, Color32::from_gray(150)), egui::StrokeKind::Inside);
++    painter.rect(
++        rect,
++        egui::CornerRadius::same(4),
++        Color32::from_rgba_unmultiplied(255, 255, 255, 238),
++        Stroke::new(1.0, Color32::from_gray(150)),
++        egui::StrokeKind::Inside,
++    );
 +    for (i, ((colour, _), galley)) in rows.iter().zip(galleys).enumerate() {
 +        let y = rect.min.y + 4.0 + row_h * i as f32;
 +        let swatch = Rect::from_min_size(pos2(rect.min.x + 6.0, y + 3.0), vec2(14.0, 10.0));
