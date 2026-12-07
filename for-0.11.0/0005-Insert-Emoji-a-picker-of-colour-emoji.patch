@@ -1,0 +1,2894 @@
+From 000dfed74782a54b9d580dbab5c2685fef30f0e7 Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:47:08 +0700
+Subject: [PATCH 05/10] Insert > Emoji: a picker of colour emoji
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A new Insert › Symbols › Emoji button opens a picker: a search box, the emoji
+used last, a tab for each group (smileys, people, animals, food, travel,
+activities, objects, symbols, flags) and the grid of the group. A click puts the
+emoji in the text at the caret and closes the menu.
+
+egui draws text in one colour, so the picker draws each emoji the way the page
+does: shaped in the colour emoji font and painted by the document renderer
+(COLR, sbix and CBDT) into a small texture, only for the rows on screen. The
+list is Unicode's emoji-test.txt (fully-qualified, no skin tones; Unicode
+License v3, row added to ATTRIBUTION.md) without the emoji the installed font
+cannot draw (newer than the font, or flags on Windows, which come out as two
+letters).
+
+- Command `insert.emoji` ({"emoji": "…"}): types it in the first colour emoji
+  family installed, so emoji that are text by default (the heart) come out in
+  colour; the caret's font carries on after it; junk is refused. Test added.
+- fonts: `COLOR_EMOJI_FAMILIES`, and the colour emoji families are tried first
+  for emoji code points (the symbol fonts have outlines of the same ones).
+- `widgets::menu_button_with`: `menu_button` with how the menu closes, so a menu
+  with tabs and a search box stays open while they are used.
+- New `custom_icons.rs` (icons drawn in code, hooked in `icons.rs`) with the
+  face icon, which later icons can join.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ sources/khiankrub/ATTRIBUTION.md              |    1 +
+ .../khiankrub/crates/engine/src/cmd/insert.rs |   37 +
+ sources/khiankrub/crates/fonts/src/fontdb.rs  |   47 +-
+ sources/khiankrub/crates/fonts/src/lib.rs     |   25 +-
+ sources/khiankrub/crates/fonts/src/script.rs  |   30 +
+ .../crates/ui-egui/src/custom_icons.rs        |   66 +
+ .../crates/ui-egui/src/emoji_data.tsv         | 1926 +++++++++++++++++
+ .../crates/ui-egui/src/emoji_picker.rs        |  442 ++++
+ .../khiankrub/crates/ui-egui/src/i18n/th.tsv  |   11 +
+ sources/khiankrub/crates/ui-egui/src/icons.rs |    3 +
+ sources/khiankrub/crates/ui-egui/src/lib.rs   |    2 +
+ .../khiankrub/crates/ui-egui/src/ribbon.rs    |   14 +
+ .../khiankrub/crates/ui-egui/src/widgets.rs   |   21 +-
+ 13 files changed, 2618 insertions(+), 7 deletions(-)
+ create mode 100644 sources/khiankrub/crates/ui-egui/src/custom_icons.rs
+ create mode 100644 sources/khiankrub/crates/ui-egui/src/emoji_data.tsv
+ create mode 100644 sources/khiankrub/crates/ui-egui/src/emoji_picker.rs
+
+diff --git a/sources/khiankrub/ATTRIBUTION.md b/sources/khiankrub/ATTRIBUTION.md
+index 71db312..c60bf8c 100644
+--- a/sources/khiankrub/ATTRIBUTION.md
++++ b/sources/khiankrub/ATTRIBUTION.md
+@@ -270,3 +270,4 @@ DIP/SIPA's. Both package licences permit reproduction and distribution of the un
+ |---|---|---|---|---|
+ | `crates/krub-icons/src/thai.rs` | KrubOffice contributors; The Sarabun Project Authors | Original square; preflattened ท glyph from the existing Sarabun SemiBold face, google/fonts ofl/sarabun | Square/code MIT OR Apache-2.0; glyph SIL OFL 1.1 | Font-independent shared Thai Distribution toolbar icon |
+ | `crates/krub-icons/OFL-Sarabun.txt` | The Sarabun Project Authors | Existing Sarabun licence, copied unchanged from assets/app-icon/OFL-Sarabun.txt | SIL OFL 1.1 | Licence for the ท outline |
++| `crates/ui-egui/src/emoji_data.tsv` | Unicode, Inc. | The fully-qualified emoji of `emoji-test.txt` (Emoji 18.0, 2026-04-30) without the skin-tone variants: group, emoji and English name for Insert › Emoji | Unicode License v3 (https://www.unicode.org/license.txt) |
+diff --git a/sources/khiankrub/crates/engine/src/cmd/insert.rs b/sources/khiankrub/crates/engine/src/cmd/insert.rs
+index 6b74957..5bd19f5 100644
+--- a/sources/khiankrub/crates/engine/src/cmd/insert.rs
++++ b/sources/khiankrub/crates/engine/src/cmd/insert.rs
+@@ -107,6 +107,9 @@ pub fn specs() -> Vec<CommandSpec> {
+             sel_result(s)
+         }),
+         CommandSpec::new("insert.dateTime", "Date & Time", "Insert › Text", date_time).params(r#"{"format"?: "M/d/yyyy", "update"?: bool}"#),
++        CommandSpec::new("insert.emoji", "Emoji", "Insert › Symbols", emoji).params(
++            r#"{"emoji": string}  (1–64 characters, one emoji or sequence: typed in the colour emoji font installed, so the emoji that are text by default (heart, star) come out in colour too; nothing else in the text changes font)"#,
++        ),
+         CommandSpec::new("insert.symbol", "Symbol", "Insert › Symbols", symbol).params(r#"{"char": string, "font"?: family (the symbol's own font)}"#),
+         CommandSpec::new("insert.field", "Field", "Insert › Text › Quick Parts", field).key("Mod+F9").params(r#"{"instr": string, "result"?: string}"#),
+         // Word's Alt+Shift+D / T / P (Control+Shift+… in Word for Mac): DATE, TIME and PAGE fields.
+@@ -1286,6 +1289,18 @@ fn symbol(s: &mut Session, v: &Value) -> CmdResult {
+     sel_result(s)
+ }
+ 
++/// Insert › Emoji: [`symbol`] in the first colour emoji family installed, or
++/// in the text's own font where there is none (the font fallback then picks one).
++fn emoji(s: &mut Session, v: &Value) -> CmdResult {
++    let e = p::req_str(v, "emoji")?;
++    let db = wordcraft_fonts::FontDb::global();
++    let family = wordcraft_fonts::COLOR_EMOJI_FAMILIES.iter().copied().find(|f| db.has_family(f));
++    match family {
++        Some(f) => symbol(s, &json!({"char": e, "font": f})),
++        None => symbol(s, &json!({"char": e})),
++    }
++}
++
+ fn field(s: &mut Session, v: &Value) -> CmdResult {
+     let instr = p::req_str(v, "instr")?.trim().to_string();
+     if instr.is_empty() || instr.len() > 4096 {
+@@ -1754,6 +1769,28 @@ mod tests {
+         assert!(s.run("insert.symbol", &json!({"char": ""})).is_err());
+     }
+ 
++    /// Insert › Emoji: typed in the colour emoji font when one is installed (the emoji that are text
++    /// by default, like the heart, then come out in colour), the caret's font carries on after, and
++    /// junk is refused.
++    #[test]
++    fn emoji_are_typed_in_the_colour_emoji_font() {
++        let mut s = Session::new(wordcraft_doc::Document::from_text("ab"));
++        s.run("caret.docEnd", &json!({})).unwrap();
++        s.run("insert.emoji", &json!({"emoji": "\u{2764}\u{FE0F}"})).unwrap();
++        s.run("text.insert", &json!({"text": "c"})).unwrap();
++        let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
++        assert_eq!(p.text, "ab\u{2764}\u{FE0F}c");
++        let db = wordcraft_fonts::FontDb::global();
++        match wordcraft_fonts::COLOR_EMOJI_FAMILIES.iter().find(|f| db.has_family(f)) {
++            Some(f) => assert_eq!(p.props_of_char(2).font.as_deref(), Some(*f), "the heart takes the colour emoji font"),
++            None => assert_eq!(p.props_of_char(2).font, None, "no colour emoji font installed: the text's own"),
++        }
++        assert_eq!(p.props_of_char(p.text.len() - 1).font, None, "typing after it goes on in the text's font");
++        assert!(s.run("insert.emoji", &json!({"emoji": ""})).is_err());
++        assert!(s.run("insert.emoji", &json!({})).is_err());
++        assert!(s.run("insert.emoji", &json!({"emoji": "x".repeat(65)})).is_err());
++    }
++
+     #[test]
+     fn date_pictures() {
+         let d = format_date("yyyy-MM-dd");
+diff --git a/sources/khiankrub/crates/fonts/src/fontdb.rs b/sources/khiankrub/crates/fonts/src/fontdb.rs
+index 5048362..caf0686 100644
+--- a/sources/khiankrub/crates/fonts/src/fontdb.rs
++++ b/sources/khiankrub/crates/fonts/src/fontdb.rs
+@@ -574,15 +574,17 @@ const RUN_FALLBACK_CACHE_CHARS: usize = 1 << 20;
+ /// complex-script character `complex` (Thai, Myanmar…) faces with OpenType layout tables, the
+ /// script's own families first, as the per-character fallback ranks them; then the fallback
+ /// family, upright, nearest to regular weight.
+-fn fallback_order(faces: &[Arc<FontFace>], exclude: u32, rtl: bool, complex: Option<char>) -> Vec<&Arc<FontFace>> {
++fn fallback_order(faces: &[Arc<FontFace>], exclude: u32, rtl: bool, complex: Option<char>, emoji: bool) -> Vec<&Arc<FontFace>> {
+     let mut order: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.id != exclude).collect();
++    // Emoji: the colour emoji families first (the symbol fonts have outlines of the same code points).
++    let colour = |f: &FontFace| emoji && !crate::is_color_emoji_family(&f.family);
+     let rank =
+         |f: &FontFace| if rtl { RTL_FALLBACKS.iter().position(|n| f.family.eq_ignore_ascii_case(n)).unwrap_or(RTL_FALLBACKS.len()) } else { 0 };
+     let shaping = |f: &FontFace| match complex {
+         Some(c) => (!f.has_layout_tables(), crate::fallback_rank(c, &f.family)),
+         None => (false, 0),
+     };
+-    order.sort_by_key(|f| (rank(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32));
++    order.sort_by_key(|f| (rank(f), colour(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32));
+     order
+ }
+ 
+@@ -1504,6 +1506,7 @@ impl FontDb {
+ 
+     /// The fallback face for `c`, and the number of loaded faces it was chosen from.
+     fn search_fallback(&self, c: char, exclude: u32) -> (Option<Arc<FontFace>>, usize) {
++        self.ensure_color_emoji(&[c]);
+         let (found, n) = self.loaded_fallback(c, exclude);
+         if found.is_some() {
+             return (found, n);
+@@ -1547,7 +1550,10 @@ impl FontDb {
+         // the script's own families, so syllables reorder and stack (#604).
+         let complex = crate::needs_layout_tables(c);
+         let shaping = |f: &FontFace| if complex { (!f.has_layout_tables(), crate::fallback_rank(c, &f.family)) } else { (false, 0) };
+-        order.sort_by_key(|f| (rank(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32));
++        // Emoji: the colour emoji families first.
++        let emoji = crate::is_emoji_presentation(c);
++        let colour = |f: &FontFace| emoji && !crate::is_color_emoji_family(&f.family);
++        order.sort_by_key(|f| (rank(f), colour(f), shaping(f), !f.family.eq_ignore_ascii_case(FALLBACK_FAMILY), f.italic, (f.weight - 400.0).abs() as i32));
+         (order.into_iter().find(|f| f.covers(c)).cloned(), faces.len())
+     }
+ 
+@@ -1596,6 +1602,7 @@ impl FontDb {
+     }
+ 
+     fn search_run(&self, chars: &[char], exclude: u32, bold: bool, italic: bool) -> Option<Arc<FontFace>> {
++        self.ensure_color_emoji(chars);
+         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+         let mut base = self.loaded_covering(chars, exclude);
+         #[cfg(not(target_arch = "wasm32"))]
+@@ -1647,9 +1654,41 @@ impl FontDb {
+         // A complex-script character picks the families its script prefers (the lowest one: the
+         // run's characters come sorted).
+         let complex = chars.iter().copied().find(|c| crate::needs_layout_tables(*c));
+-        fallback_order(&faces, exclude, rtl, complex).into_iter().find(|f| chars.iter().all(|c| f.covers(*c))).cloned()
++        let emoji = chars.iter().any(|c| crate::is_emoji_presentation(*c));
++        fallback_order(&faces, exclude, rtl, complex, emoji).into_iter().find(|f| chars.iter().all(|c| f.covers(*c))).cloned()
+     }
+ 
++    /// Emoji that are in colour by default want a colour emoji font. The faces already loaded are
++    /// often the symbol fonts (Segoe UI Symbol, Noto Emoji), which have outlines for the same code
++    /// points and were loaded for some other symbol, so a search among the loaded faces would draw
++    /// the emoji in black: load the first installed colour emoji family before choosing.
++    /// Each family is tried once; a PC with none is left as it was.
++    #[cfg(not(target_arch = "wasm32"))]
++    fn ensure_color_emoji(&self, chars: &[char]) {
++        if !chars.iter().any(|c| crate::is_emoji_presentation(*c)) || crate::COLOR_EMOJI_FAMILIES.iter().any(|f| self.is_loaded(f)) {
++            return;
++        }
++        if !self.sys.lock().unwrap_or_else(|e| e.into_inner()).enabled {
++            return;
++        }
++        let _searching = self.searching.lock().unwrap_or_else(|e| e.into_inner());
++        let cataloged: Vec<String> = self.read_catalog().iter().map(|e| e.family.clone()).collect();
++        for fam in crate::COLOR_EMOJI_FAMILIES {
++            if self.is_loaded(fam) || !cataloged.iter().any(|f| f.eq_ignore_ascii_case(fam)) {
++                continue;
++            }
++            if !self.sys.lock().unwrap_or_else(|e| e.into_inner()).tried.insert(fam) {
++                continue;
++            }
++            if self.load_cataloged(fam) {
++                return;
++            }
++        }
++    }
++
++    #[cfg(target_arch = "wasm32")]
++    fn ensure_color_emoji(&self, _chars: &[char]) {}
++
+     /// Load a system font covering `c` (preferred fallback families first, then any cataloged
+     /// file under 40 MB, found through the coverage index). Returns true if one was loaded.
+     /// Misses are remembered.
+diff --git a/sources/khiankrub/crates/fonts/src/lib.rs b/sources/khiankrub/crates/fonts/src/lib.rs
+index 9b84699..1f62759 100644
+--- a/sources/khiankrub/crates/fonts/src/lib.rs
++++ b/sources/khiankrub/crates/fonts/src/lib.rs
+@@ -23,7 +23,7 @@ pub use fontdb::{
+ pub use harfrust::Feature;
+ use harfrust::{Direction, ShapeOptions, ShapePlan, ShapePlanKey, Shaper, Tag, UnicodeBuffer};
+ pub use kurbo::BezPath;
+-pub use script::{fallback_rank, needs_layout_tables, script_fallbacks};
++pub use script::{COLOR_EMOJI_FAMILIES, fallback_rank, is_color_emoji_family, is_emoji_presentation, needs_layout_tables, script_fallbacks};
+ use skrifa::MetadataProvider;
+ use skrifa::instance::Size;
+ pub use ui_fallback::{SystemUiFont, is_cjk, system_cjk_ui_font, system_cjk_ui_font_for, ui_needs_system_cjk, ui_uncovered_cjk};
+@@ -326,6 +326,29 @@ mod tests {
+         }
+     }
+ 
++    /// Emoji that are in colour by default are drawn by a colour emoji family, not by a symbol
++    /// font with outlines for the same code points (Segoe UI Symbol drew them in black), even when
++    /// such a symbol font is already loaded. Text symbols (heart, star) keep their text look.
++    /// System-dependent: passes where no colour emoji family is installed.
++    #[cfg(not(target_arch = "wasm32"))]
++    #[test]
++    fn emoji_prefer_a_colour_emoji_family() {
++        assert!(is_emoji_presentation('\u{1F600}') && is_emoji_presentation('\u{1F389}') && is_emoji_presentation('\u{2705}'));
++        assert!(!is_emoji_presentation('\u{2764}') && !is_emoji_presentation('\u{2605}') && !is_emoji_presentation('A'));
++        assert!(COLOR_EMOJI_FAMILIES.iter().all(|f| is_color_emoji_family(f)) && !is_color_emoji_family("Segoe UI Symbol"));
++        let db = FontDb::global();
++        let Some(installed) = COLOR_EMOJI_FAMILIES.iter().find(|f| db.has_family(f)) else {
++            eprintln!("skipped: no colour emoji font installed");
++            return;
++        };
++        // A symbol font is loaded first, as a star or an arrow in some document would do.
++        let _ = db.fallback_for('\u{2605}', u32::MAX);
++        let one = db.fallback_for('\u{1F600}', u32::MAX).expect("an emoji has a face");
++        assert!(is_color_emoji_family(&one.family), "one emoji: {} (installed: {installed})", one.family);
++        let run = db.fallback_for_run(&['\u{1F600}', '\u{1F389}'], u32::MAX, false, false).expect("a run of emoji has a face");
++        assert!(is_color_emoji_family(&run.family), "a run: {}", run.family);
++    }
++
+     #[test]
+     fn last_resort_face_parses() {
+         let f = fontdb::last_resort_face();
+diff --git a/sources/khiankrub/crates/fonts/src/script.rs b/sources/khiankrub/crates/fonts/src/script.rs
+index 1c7c960..facc4cb 100644
+--- a/sources/khiankrub/crates/fonts/src/script.rs
++++ b/sources/khiankrub/crates/fonts/src/script.rs
+@@ -77,6 +77,11 @@ pub fn needs_layout_tables(c: char) -> bool {
+ /// it: the platforms' own OpenType fonts and the open Noto/SIL families. Apple's older fonts for
+ /// these scripts carry only AAT tables (which the shaper doesn't read), so they come last.
+ pub fn script_fallbacks(c: char) -> &'static [&'static str] {
++    // Colour emoji: an emoji is drawn by a colour emoji family first. The symbol fonts
++    // (Segoe UI Symbol, Noto Emoji) have the same code points as outlines, so they drew it in black.
++    if is_emoji_presentation(c) {
++        return COLOR_EMOJI_FAMILIES;
++    }
+     match c.script() {
+         Script::Myanmar => &["Myanmar Text", "Noto Sans Myanmar", "Padauk", "Pyidaungsu", "Noto Serif Myanmar", "Myanmar Sangam MN", "Myanmar MN"],
+         Script::Khmer => &["Leelawadee UI", "Khmer UI", "Noto Sans Khmer", "Noto Serif Khmer", "Khmer OS", "Khmer Sangam MN", "Khmer MN"],
+@@ -89,6 +94,31 @@ pub fn script_fallbacks(c: char) -> &'static [&'static str] {
+     }
+ }
+ 
++/// Families that draw emoji in colour (COLR, sbix or CBDT tables), the one the platform ships first.
++pub const COLOR_EMOJI_FAMILIES: &[&str] = &["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"];
++
++/// Whether `family` is one of the colour emoji families.
++pub fn is_color_emoji_family(family: &str) -> bool {
++    COLOR_EMOJI_FAMILIES.iter().any(|f| f.eq_ignore_ascii_case(family))
++}
++
++/// Whether `c` is drawn as an emoji by default (Unicode's Emoji_Presentation): the pictograph
++/// blocks, flags' regional indicators and the BMP emoji that are in colour without U+FE0F. Symbols
++/// that are text by default (heart, star, check mark, smiley face) are not: a font chosen for them
++/// keeps their text look.
++pub fn is_emoji_presentation(c: char) -> bool {
++    let u = u32::from(c);
++    matches!(u,
++        0x1F300..=0x1F64F | 0x1F680..=0x1F6FF | 0x1F900..=0x1F9FF | 0x1FA70..=0x1FAFF | 0x1F1E6..=0x1F1FF
++        | 0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x1F201 | 0x1F21A | 0x1F22F | 0x1F232..=0x1F236
++        | 0x1F238..=0x1F23A | 0x1F250..=0x1F251
++        | 0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE | 0x2614..=0x2615
++        | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5
++        | 0x26CE | 0x26D4 | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A..=0x270B
++        | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF
++        | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55)
++}
++
+ /// How well `family` suits `c` as a fallback: 0 for the first preferred family, then the others
+ /// in order; then families named after the script ("Noto Sans Tamil"); then everything else.
+ pub fn fallback_rank(c: char, family: &str) -> usize {
+diff --git a/sources/khiankrub/crates/ui-egui/src/custom_icons.rs b/sources/khiankrub/crates/ui-egui/src/custom_icons.rs
+new file mode 100644
+index 0000000..5936583
+--- /dev/null
++++ b/sources/khiankrub/crates/ui-egui/src/custom_icons.rs
+@@ -0,0 +1,66 @@
++//! Icons drawn in code on a 24-unit grid. Original artwork: nothing is copied from any other
++//! product.
++
++use egui::{Color32, Painter, Pos2, Rect, Stroke, vec2};
++
++/// Draws the icon `name` into `r` in `ink`; false when `name` is not one of these.
++pub fn paint(p: &Painter, r: Rect, name: &str, ink: Color32) -> bool {
++    let size = r.width().min(r.height());
++    if !size.is_finite() || size <= 0.5 || !r.center().is_finite() {
++        return name == "emoji";
++    }
++    let s = size / 24.0;
++    let pen = Pen { p, o: r.center() - vec2(size, size) * 0.5, s, ink };
++    match name {
++        "emoji" => emoji_icon(&pen),
++        _ => return false,
++    }
++    true
++}
++
++/// A pen on the 24-unit grid.
++struct Pen<'a> {
++    p: &'a Painter,
++    o: Pos2,
++    s: f32,
++    ink: Color32,
++}
++
++impl Pen<'_> {
++    fn at(&self, x: f32, y: f32) -> Pos2 {
++        self.o + vec2(x, y) * self.s
++    }
++    fn stroke(&self) -> Stroke {
++        Stroke::new((1.4 * self.s).max(0.9), self.ink)
++    }
++    fn line(&self, a: (f32, f32), b: (f32, f32)) {
++        self.p.line_segment([self.at(a.0, a.1), self.at(b.0, b.1)], self.stroke());
++    }
++    fn poly(&self, pts: &[(f32, f32)]) {
++        for w in pts.windows(2) {
++            if let [a, b] = w {
++                self.line(*a, *b);
++            }
++        }
++    }
++}
++
++/// Insert › Emoji: a smiling face, tinted warm yellow while enabled (an emoji is colourful).
++fn emoji_icon(pen: &Pen) {
++    let centre = pen.at(12.0, 12.0);
++    if pen.ink != crate::theme::Tokens::get(pen.p.ctx()).text_disabled {
++        pen.p.circle_filled(centre, 9.0 * pen.s, Color32::from_rgba_unmultiplied(0xFF, 0xC8, 0x3D, 0xB4));
++    }
++    pen.p.circle_stroke(centre, 9.0 * pen.s, pen.stroke());
++    for x in [8.8, 15.2] {
++        pen.p.circle_filled(pen.at(x, 10.0), 1.25 * pen.s, pen.ink);
++    }
++    // The smile: an arc of the face's own circle, below the eyes.
++    let arc: Vec<(f32, f32)> = (0..=6)
++        .map(|i| {
++            let a = (28.0 + 124.0 * i as f32 / 6.0).to_radians();
++            (12.0 + 5.4 * a.cos(), 12.0 + 5.4 * a.sin())
++        })
++        .collect();
++    pen.poly(&arc);
++}
+diff --git a/sources/khiankrub/crates/ui-egui/src/emoji_data.tsv b/sources/khiankrub/crates/ui-egui/src/emoji_data.tsv
+new file mode 100644
+index 0000000..c5970dc
+--- /dev/null
++++ b/sources/khiankrub/crates/ui-egui/src/emoji_data.tsv
+@@ -0,0 +1,1926 @@
++# Emoji for Insert > Emoji: group index, emoji, English name; fully-qualified emoji of Unicode emoji-test.txt
++# (Emoji 18.0, 2026-04-30; Unicode, Inc., Unicode License v3 https://www.unicode.org/license.txt), without the
++# skin-tone variants. Groups: Smileys & Emotion | People & Body | Animals & Nature | Food & Drink | Travel & Places | Activities | Objects | Symbols | Flags
++0	😀	grinning face
++0	😃	grinning face with big eyes
++0	😄	grinning face with smiling eyes
++0	😁	beaming face with smiling eyes
++0	😆	grinning squinting face
++0	😅	grinning face with sweat
++0	🤣	rolling on the floor laughing
++0	😂	face with tears of joy
++0	🙂	slightly smiling face
++0	🙃	upside-down face
++0	🫠	melting face
++0	🫫	cracking face
++0	😉	winking face
++0	😊	smiling face with smiling eyes
++0	😇	smiling face with halo
++0	🥰	smiling face with hearts
++0	😍	smiling face with heart-eyes
++0	🤩	star-struck
++0	😘	face blowing a kiss
++0	😗	kissing face
++0	☺️	smiling face
++0	😚	kissing face with closed eyes
++0	😙	kissing face with smiling eyes
++0	🥲	smiling face with tear
++0	😋	face savoring food
++0	😛	face with tongue
++0	😜	winking face with tongue
++0	🤪	zany face
++0	😝	squinting face with tongue
++0	🤑	money-mouth face
++0	🤗	smiling face with open hands
++0	🤭	face with hand over mouth
++0	🫢	face with open eyes and hand over mouth
++0	🫣	face with peeking eye
++0	🤫	shushing face
++0	🤔	thinking face
++0	🫡	saluting face
++0	🤐	zipper-mouth face
++0	🤨	face with raised eyebrow
++0	😐	neutral face
++0	😑	expressionless face
++0	😶	face without mouth
++0	🫥	dotted line face
++0	😶‍🌫️	face in clouds
++0	😏	smirking face
++0	😒	unamused face
++0	🙄	face with rolling eyes
++0	😬	grimacing face
++0	😮‍💨	face exhaling
++0	🤥	lying face
++0	🫨	shaking face
++0	🙂‍↔️	head shaking horizontally
++0	🙂‍↕️	head shaking vertically
++0	😌	relieved face
++0	😔	pensive face
++0	😪	sleepy face
++0	🤤	drooling face
++0	😴	sleeping face
++0	🫩	face with bags under eyes
++0	😷	face with medical mask
++0	🤒	face with thermometer
++0	🤕	face with head-bandage
++0	🤢	nauseated face
++0	🤮	face vomiting
++0	🤧	sneezing face
++0	🥵	hot face
++0	🥶	cold face
++0	🥴	woozy face
++0	😵	face with crossed-out eyes
++0	😵‍💫	face with spiral eyes
++0	🤯	exploding head
++0	🤠	cowboy hat face
++0	🥳	partying face
++0	🥸	disguised face
++0	😎	smiling face with sunglasses
++0	🤓	nerd face
++0	🧐	face with monocle
++0	😕	confused face
++0	🫤	face with diagonal mouth
++0	😟	worried face
++0	🙁	slightly frowning face
++0	☹️	frowning face
++0	😮	face with open mouth
++0	😯	hushed face
++0	😲	astonished face
++0	😳	flushed face
++0	🫪	distorted face
++0	🥺	pleading face
++0	🥹	face holding back tears
++0	😦	frowning face with open mouth
++0	😧	anguished face
++0	😨	fearful face
++0	😰	anxious face with sweat
++0	😥	sad but relieved face
++0	😢	crying face
++0	😭	loudly crying face
++0	😱	face screaming in fear
++0	😖	confounded face
++0	😣	persevering face
++0	😞	disappointed face
++0	😓	downcast face with sweat
++0	😩	weary face
++0	😫	tired face
++0	🥱	yawning face
++0	😤	face with steam from nose
++0	😡	enraged face
++0	😠	angry face
++0	🤬	face with symbols on mouth
++0	😈	smiling face with horns
++0	👿	angry face with horns
++0	💀	skull
++0	☠️	skull and crossbones
++0	💩	pile of poo
++0	🤡	clown face
++0	👹	ogre
++0	👺	goblin
++0	👻	ghost
++0	👽	alien
++0	👾	alien monster
++0	🤖	robot
++0	😺	grinning cat
++0	😸	grinning cat with smiling eyes
++0	😹	cat with tears of joy
++0	😻	smiling cat with heart-eyes
++0	😼	cat with wry smile
++0	😽	kissing cat
++0	🙀	weary cat
++0	😿	crying cat
++0	😾	pouting cat
++0	🙈	see-no-evil monkey
++0	🙉	hear-no-evil monkey
++0	🙊	speak-no-evil monkey
++0	💌	love letter
++0	💘	heart with arrow
++0	💝	heart with ribbon
++0	💖	sparkling heart
++0	💗	growing heart
++0	💓	beating heart
++0	💞	revolving hearts
++0	💕	two hearts
++0	💟	heart decoration
++0	❣️	heart exclamation
++0	💔	broken heart
++0	❤️‍🔥	heart on fire
++0	❤️‍🩹	mending heart
++0	❤️	red heart
++0	🩷	pink heart
++0	🧡	orange heart
++0	💛	yellow heart
++0	💚	green heart
++0	💙	blue heart
++0	🩵	light blue heart
++0	💜	purple heart
++0	🤎	brown heart
++0	🖤	black heart
++0	🩶	grey heart
++0	🤍	white heart
++0	💋	kiss mark
++0	💯	hundred points
++0	💢	anger symbol
++0	🫯	fight cloud
++0	💥	collision
++0	💫	dizzy
++0	💦	sweat droplets
++0	💨	dashing away
++0	🕳️	hole
++0	💬	speech balloon
++0	👁️‍🗨️	eye in speech bubble
++0	🗨️	left speech bubble
++0	🗯️	right anger bubble
++0	💭	thought balloon
++0	💤	ZZZ
++1	👋	waving hand
++1	🤚	raised back of hand
++1	🖐️	hand with fingers splayed
++1	✋	raised hand
++1	🖖	vulcan salute
++1	🫱	rightwards hand
++1	🫲	leftwards hand
++1	🫳	palm down hand
++1	🫴	palm up hand
++1	🫷	leftwards pushing hand
++1	🫸	rightwards pushing hand
++1	👌	OK hand
++1	🤌	pinched fingers
++1	🤏	pinching hand
++1	✌️	victory hand
++1	🤞	crossed fingers
++1	🫰	hand with index finger and thumb crossed
++1	🤟	love-you gesture
++1	🤘	sign of the horns
++1	🤙	call me hand
++1	👈	backhand index pointing left
++1	👉	backhand index pointing right
++1	👆	backhand index pointing up
++1	🖕	middle finger
++1	👇	backhand index pointing down
++1	☝️	index pointing up
++1	🫵	index pointing at the viewer
++1	👍	thumbs up
++1	👎	thumbs down
++1	🫹	leftwards thumb sign
++1	🫺	rightwards thumb sign
++1	✊	raised fist
++1	👊	oncoming fist
++1	🤛	left-facing fist
++1	🤜	right-facing fist
++1	👏	clapping hands
++1	🙌	raising hands
++1	🫶	heart hands
++1	👐	open hands
++1	🤲	palms up together
++1	🤝	handshake
++1	🙏	folded hands
++1	✍️	writing hand
++1	💅	nail polish
++1	🤳	selfie
++1	💪	flexed biceps
++1	🦾	mechanical arm
++1	🦿	mechanical leg
++1	🦵	leg
++1	🦶	foot
++1	👂	ear
++1	🦻	ear with hearing aid
++1	👃	nose
++1	🧠	brain
++1	🫀	anatomical heart
++1	🫁	lungs
++1	🦷	tooth
++1	🦴	bone
++1	👀	eyes
++1	👁️	eye
++1	👅	tongue
++1	👄	mouth
++1	🫦	biting lip
++1	👶	baby
++1	🧒	child
++1	👦	boy
++1	👧	girl
++1	🧑	person
++1	👱	person: blond hair
++1	👨	man
++1	🧔	person: beard
++1	🧔‍♂️	man: beard
++1	🧔‍♀️	woman: beard
++1	👨‍🦰	man: red hair
++1	👨‍🦱	man: curly hair
++1	👨‍🦳	man: white hair
++1	👨‍🦲	man: bald
++1	👩	woman
++1	👩‍🦰	woman: red hair
++1	🧑‍🦰	person: red hair
++1	👩‍🦱	woman: curly hair
++1	🧑‍🦱	person: curly hair
++1	👩‍🦳	woman: white hair
++1	🧑‍🦳	person: white hair
++1	👩‍🦲	woman: bald
++1	🧑‍🦲	person: bald
++1	👱‍♀️	woman: blond hair
++1	👱‍♂️	man: blond hair
++1	🧓	older person
++1	👴	old man
++1	👵	old woman
++1	🙍	person frowning
++1	🙍‍♂️	man frowning
++1	🙍‍♀️	woman frowning
++1	🙎	person pouting
++1	🙎‍♂️	man pouting
++1	🙎‍♀️	woman pouting
++1	🙅	person gesturing NO
++1	🙅‍♂️	man gesturing NO
++1	🙅‍♀️	woman gesturing NO
++1	🙆	person gesturing OK
++1	🙆‍♂️	man gesturing OK
++1	🙆‍♀️	woman gesturing OK
++1	💁	person tipping hand
++1	💁‍♂️	man tipping hand
++1	💁‍♀️	woman tipping hand
++1	🙋	person raising hand
++1	🙋‍♂️	man raising hand
++1	🙋‍♀️	woman raising hand
++1	🧏	deaf person
++1	🧏‍♂️	deaf man
++1	🧏‍♀️	deaf woman
++1	🙇	person bowing
++1	🙇‍♂️	man bowing
++1	🙇‍♀️	woman bowing
++1	🤦	person facepalming
++1	🤦‍♂️	man facepalming
++1	🤦‍♀️	woman facepalming
++1	🤷	person shrugging
++1	🤷‍♂️	man shrugging
++1	🤷‍♀️	woman shrugging
++1	🧑‍⚕️	health worker
++1	👨‍⚕️	man health worker
++1	👩‍⚕️	woman health worker
++1	🧑‍🎓	student
++1	👨‍🎓	man student
++1	👩‍🎓	woman student
++1	🧑‍🏫	teacher
++1	👨‍🏫	man teacher
++1	👩‍🏫	woman teacher
++1	🧑‍⚖️	judge
++1	👨‍⚖️	man judge
++1	👩‍⚖️	woman judge
++1	🧑‍🌾	farmer
++1	👨‍🌾	man farmer
++1	👩‍🌾	woman farmer
++1	🧑‍🍳	cook
++1	👨‍🍳	man cook
++1	👩‍🍳	woman cook
++1	🧑‍🔧	mechanic
++1	👨‍🔧	man mechanic
++1	👩‍🔧	woman mechanic
++1	🧑‍🏭	factory worker
++1	👨‍🏭	man factory worker
++1	👩‍🏭	woman factory worker
++1	🧑‍💼	office worker
++1	👨‍💼	man office worker
++1	👩‍💼	woman office worker
++1	🧑‍🔬	scientist
++1	👨‍🔬	man scientist
++1	👩‍🔬	woman scientist
++1	🧑‍💻	technologist
++1	👨‍💻	man technologist
++1	👩‍💻	woman technologist
++1	🧑‍🎤	singer
++1	👨‍🎤	man singer
++1	👩‍🎤	woman singer
++1	🧑‍🎨	artist
++1	👨‍🎨	man artist
++1	👩‍🎨	woman artist
++1	🧑‍✈️	pilot
++1	👨‍✈️	man pilot
++1	👩‍✈️	woman pilot
++1	🧑‍🚀	astronaut
++1	👨‍🚀	man astronaut
++1	👩‍🚀	woman astronaut
++1	🧑‍🚒	firefighter
++1	👨‍🚒	man firefighter
++1	👩‍🚒	woman firefighter
++1	👮	police officer
++1	👮‍♂️	man police officer
++1	👮‍♀️	woman police officer
++1	🕵️	detective
++1	🕵️‍♂️	man detective
++1	🕵️‍♀️	woman detective
++1	💂	guard
++1	💂‍♂️	man guard
++1	💂‍♀️	woman guard
++1	🥷	ninja
++1	👷	construction worker
++1	👷‍♂️	man construction worker
++1	👷‍♀️	woman construction worker
++1	🫅	person with crown
++1	🤴	prince
++1	👸	princess
++1	👳	person wearing turban
++1	👳‍♂️	man wearing turban
++1	👳‍♀️	woman wearing turban
++1	👲	person with skullcap
++1	🧕	woman with headscarf
++1	🤵	person in tuxedo
++1	🤵‍♂️	man in tuxedo
++1	🤵‍♀️	woman in tuxedo
++1	👰	person with veil
++1	👰‍♂️	man with veil
++1	👰‍♀️	woman with veil
++1	🤰	pregnant woman
++1	🫃	pregnant man
++1	🫄	pregnant person
++1	🤱	breast-feeding
++1	👩‍🍼	woman feeding baby
++1	👨‍🍼	man feeding baby
++1	🧑‍🍼	person feeding baby
++1	👼	baby angel
++1	🎅	Santa Claus
++1	🤶	Mrs. Claus
++1	🧑‍🎄	Mx Claus
++1	🦸	superhero
++1	🦸‍♂️	man superhero
++1	🦸‍♀️	woman superhero
++1	🦹	supervillain
++1	🦹‍♂️	man supervillain
++1	🦹‍♀️	woman supervillain
++1	🧙	mage
++1	🧙‍♂️	man mage
++1	🧙‍♀️	woman mage
++1	🧚	fairy
++1	🧚‍♂️	man fairy
++1	🧚‍♀️	woman fairy
++1	🧛	vampire
++1	🧛‍♂️	man vampire
++1	🧛‍♀️	woman vampire
++1	🧜	merperson
++1	🧜‍♂️	merman
++1	🧜‍♀️	mermaid
++1	🧝	elf
++1	🧝‍♂️	man elf
++1	🧝‍♀️	woman elf
++1	🧞	genie
++1	🧞‍♂️	man genie
++1	🧞‍♀️	woman genie
++1	🧟	zombie
++1	🧟‍♂️	man zombie
++1	🧟‍♀️	woman zombie
++1	🧌	troll
++1	🫈	hairy creature
++1	💆	person getting massage
++1	💆‍♂️	man getting massage
++1	💆‍♀️	woman getting massage
++1	💇	person getting haircut
++1	💇‍♂️	man getting haircut
++1	💇‍♀️	woman getting haircut
++1	🚶	person walking
++1	🚶‍♂️	man walking
++1	🚶‍♀️	woman walking
++1	🚶‍➡️	person walking facing right
++1	🚶‍♀️‍➡️	woman walking facing right
++1	🚶‍♂️‍➡️	man walking facing right
++1	🧍	person standing
++1	🧍‍♂️	man standing
++1	🧍‍♀️	woman standing
++1	🧎	person kneeling
++1	🧎‍♂️	man kneeling
++1	🧎‍♀️	woman kneeling
++1	🧎‍➡️	person kneeling facing right
++1	🧎‍♀️‍➡️	woman kneeling facing right
++1	🧎‍♂️‍➡️	man kneeling facing right
++1	🧑‍🦯	person with white cane
++1	🧑‍🦯‍➡️	person with white cane facing right
++1	👨‍🦯	man with white cane
++1	👨‍🦯‍➡️	man with white cane facing right
++1	👩‍🦯	woman with white cane
++1	👩‍🦯‍➡️	woman with white cane facing right
++1	🧑‍🦼	person in motorized wheelchair
++1	🧑‍🦼‍➡️	person in motorized wheelchair facing right
++1	👨‍🦼	man in motorized wheelchair
++1	👨‍🦼‍➡️	man in motorized wheelchair facing right
++1	👩‍🦼	woman in motorized wheelchair
++1	👩‍🦼‍➡️	woman in motorized wheelchair facing right
++1	🧑‍🦽	person in manual wheelchair
++1	🧑‍🦽‍➡️	person in manual wheelchair facing right
++1	👨‍🦽	man in manual wheelchair
++1	👨‍🦽‍➡️	man in manual wheelchair facing right
++1	👩‍🦽	woman in manual wheelchair
++1	👩‍🦽‍➡️	woman in manual wheelchair facing right
++1	🏃	person running
++1	🏃‍♂️	man running
++1	🏃‍♀️	woman running
++1	🏃‍➡️	person running facing right
++1	🏃‍♀️‍➡️	woman running facing right
++1	🏃‍♂️‍➡️	man running facing right
++1	🧑‍🩰	ballet dancer
++1	💃	woman dancing
++1	🕺	man dancing
++1	🕴️	person in suit levitating
++1	👯	people with bunny ears
++1	👯‍♂️	men with bunny ears
++1	👯‍♀️	women with bunny ears
++1	🧖	person in steamy room
++1	🧖‍♂️	man in steamy room
++1	🧖‍♀️	woman in steamy room
++1	🧗	person climbing
++1	🧗‍♂️	man climbing
++1	🧗‍♀️	woman climbing
++1	🤺	person fencing
++1	🏇	horse racing
++1	⛷️	skier
++1	🏂	snowboarder
++1	🏌️	person golfing
++1	🏌️‍♂️	man golfing
++1	🏌️‍♀️	woman golfing
++1	🏄	person surfing
++1	🏄‍♂️	man surfing
++1	🏄‍♀️	woman surfing
++1	🚣	person rowing boat
++1	🚣‍♂️	man rowing boat
++1	🚣‍♀️	woman rowing boat
++1	🏊	person swimming
++1	🏊‍♂️	man swimming
++1	🏊‍♀️	woman swimming
++1	⛹️	person bouncing ball
++1	⛹️‍♂️	man bouncing ball
++1	⛹️‍♀️	woman bouncing ball
++1	🏋️	person lifting weights
++1	🏋️‍♂️	man lifting weights
++1	🏋️‍♀️	woman lifting weights
++1	🚴	person biking
++1	🚴‍♂️	man biking
++1	🚴‍♀️	woman biking
++1	🚵	person mountain biking
++1	🚵‍♂️	man mountain biking
++1	🚵‍♀️	woman mountain biking
++1	🤸	person cartwheeling
++1	🤸‍♂️	man cartwheeling
++1	🤸‍♀️	woman cartwheeling
++1	🤼	people wrestling
++1	🤼‍♂️	men wrestling
++1	🤼‍♀️	women wrestling
++1	🤽	person playing water polo
++1	🤽‍♂️	man playing water polo
++1	🤽‍♀️	woman playing water polo
++1	🤾	person playing handball
++1	🤾‍♂️	man playing handball
++1	🤾‍♀️	woman playing handball
++1	🤹	person juggling
++1	🤹‍♂️	man juggling
++1	🤹‍♀️	woman juggling
++1	🧘	person in lotus position
++1	🧘‍♂️	man in lotus position
++1	🧘‍♀️	woman in lotus position
++1	🛀	person taking bath
++1	🛌	person in bed
++1	🧑‍🤝‍🧑	people holding hands
++1	👭	women holding hands
++1	👫	woman and man holding hands
++1	👬	men holding hands
++1	💏	kiss
++1	👩‍❤️‍💋‍👨	kiss: woman, man
++1	👨‍❤️‍💋‍👨	kiss: man, man
++1	👩‍❤️‍💋‍👩	kiss: woman, woman
++1	💑	couple with heart
++1	👩‍❤️‍👨	couple with heart: woman, man
++1	👨‍❤️‍👨	couple with heart: man, man
++1	👩‍❤️‍👩	couple with heart: woman, woman
++1	👨‍👩‍👦	family: man, woman, boy
++1	👨‍👩‍👧	family: man, woman, girl
++1	👨‍👩‍👧‍👦	family: man, woman, girl, boy
++1	👨‍👩‍👦‍👦	family: man, woman, boy, boy
++1	👨‍👩‍👧‍👧	family: man, woman, girl, girl
++1	👨‍👨‍👦	family: man, man, boy
++1	👨‍👨‍👧	family: man, man, girl
++1	👨‍👨‍👧‍👦	family: man, man, girl, boy
++1	👨‍👨‍👦‍👦	family: man, man, boy, boy
++1	👨‍👨‍👧‍👧	family: man, man, girl, girl
++1	👩‍👩‍👦	family: woman, woman, boy
++1	👩‍👩‍👧	family: woman, woman, girl
++1	👩‍👩‍👧‍👦	family: woman, woman, girl, boy
++1	👩‍👩‍👦‍👦	family: woman, woman, boy, boy
++1	👩‍👩‍👧‍👧	family: woman, woman, girl, girl
++1	👨‍👦	family: man, boy
++1	👨‍👦‍👦	family: man, boy, boy
++1	👨‍👧	family: man, girl
++1	👨‍👧‍👦	family: man, girl, boy
++1	👨‍👧‍👧	family: man, girl, girl
++1	👩‍👦	family: woman, boy
++1	👩‍👦‍👦	family: woman, boy, boy
++1	👩‍👧	family: woman, girl
++1	👩‍👧‍👦	family: woman, girl, boy
++1	👩‍👧‍👧	family: woman, girl, girl
++1	🗣️	speaking head
++1	👤	bust in silhouette
++1	👥	busts in silhouette
++1	🫂	people hugging
++1	👪	family
++1	🧑‍🧑‍🧒	family: adult, adult, child
++1	🧑‍🧑‍🧒‍🧒	family: adult, adult, child, child
++1	🧑‍🧒	family: adult, child
++1	🧑‍🧒‍🧒	family: adult, child, child
++1	👣	footprints
++1	🫆	fingerprint
++2	🐵	monkey face
++2	🐒	monkey
++2	🦍	gorilla
++2	🦧	orangutan
++2	🐶	dog face
++2	🐕	dog
++2	🦮	guide dog
++2	🐕‍🦺	service dog
++2	🐩	poodle
++2	🐺	wolf
++2	🦊	fox
++2	🦝	raccoon
++2	🐱	cat face
++2	🐈	cat
++2	🐈‍⬛	black cat
++2	🦁	lion
++2	🐯	tiger face
++2	🐅	tiger
++2	🐆	leopard
++2	🐴	horse face
++2	🫎	moose
++2	🫏	donkey
++2	🐎	horse
++2	🦄	unicorn
++2	🦓	zebra
++2	🦌	deer
++2	🦬	bison
++2	🐮	cow face
++2	🐂	ox
++2	🐃	water buffalo
++2	🐄	cow
++2	🐷	pig face
++2	🐖	pig
++2	🐗	boar
++2	🐽	pig nose
++2	🐏	ram
++2	🐑	ewe
++2	🐐	goat
++2	🐪	camel
++2	🐫	two-hump camel
++2	🦙	llama
++2	🦒	giraffe
++2	🐘	elephant
++2	🦣	mammoth
++2	🦏	rhinoceros
++2	🦛	hippopotamus
++2	🐭	mouse face
++2	🐁	mouse
++2	🐀	rat
++2	🐹	hamster
++2	🐰	rabbit face
++2	🐇	rabbit
++2	🐿️	chipmunk
++2	🦫	beaver
++2	🦔	hedgehog
++2	🦇	bat
++2	🐻	bear
++2	🐻‍❄️	polar bear
++2	🐨	koala
++2	🐼	panda
++2	🦥	sloth
++2	🦦	otter
++2	🦨	skunk
++2	🦘	kangaroo
++2	🦡	badger
++2	🐾	paw prints
++2	🦃	turkey
++2	🐔	chicken
++2	🐓	rooster
++2	🐣	hatching chick
++2	🐤	baby chick
++2	🐥	front-facing baby chick
++2	🐦	bird
++2	🐧	penguin
++2	🕊️	dove
++2	🦅	eagle
++2	🦆	duck
++2	🦢	swan
++2	🦉	owl
++2	🦤	dodo
++2	🪶	feather
++2	🦩	flamingo
++2	🦚	peacock
++2	🦜	parrot
++2	🪽	wing
++2	🐦‍⬛	black bird
++2	🪿	goose
++2	🐦‍🔥	phoenix
++2	🐸	frog
++2	🐊	crocodile
++2	🐢	turtle
++2	🦎	lizard
++2	🐍	snake
++2	🐲	dragon face
++2	🐉	dragon
++2	🦕	sauropod
++2	🦖	T-Rex
++2	🐳	spouting whale
++2	🐋	whale
++2	🐬	dolphin
++2	🫍	orca
++2	🦭	seal
++2	🐟	fish
++2	🐠	tropical fish
++2	🐡	blowfish
++2	🦈	shark
++2	🐙	octopus
++2	🐚	spiral shell
++2	🪸	coral
++2	🪼	jellyfish
++2	🦀	crab
++2	🦞	lobster
++2	🦐	shrimp
++2	🦑	squid
++2	🦪	oyster
++2	🐌	snail
++2	🦋	butterfly
++2	🫌	monarch butterfly
++2	🐛	bug
++2	🐜	ant
++2	🐝	honeybee
++2	🪲	beetle
++2	🐞	lady beetle
++2	🦗	cricket
++2	🪳	cockroach
++2	🕷️	spider
++2	🕸️	spider web
++2	🦂	scorpion
++2	🦟	mosquito
++2	🪰	fly
++2	🪱	worm
++2	🦠	microbe
++2	💐	bouquet
++2	🌸	cherry blossom
++2	💮	white flower
++2	🪷	lotus
++2	🏵️	rosette
++2	🌹	rose
++2	🥀	wilted flower
++2	🌺	hibiscus
++2	🌻	sunflower
++2	🌼	blossom
++2	🌷	tulip
++2	🪻	hyacinth
++2	🌱	seedling
++2	🪴	potted plant
++2	🌲	evergreen tree
++2	🌳	deciduous tree
++2	🌴	palm tree
++2	🌵	cactus
++2	🌾	sheaf of rice
++2	🌿	herb
++2	☘️	shamrock
++2	🍀	four leaf clover
++2	🍁	maple leaf
++2	🍂	fallen leaf
++2	🍃	leaf fluttering in wind
++2	🪹	empty nest
++2	🪺	nest with eggs
++2	🍄	mushroom
++2	🪾	leafless tree
++3	🍇	grapes
++3	🍈	melon
++3	🍉	watermelon
++3	🍊	tangerine
++3	🍋	lemon
++3	🍋‍🟩	lime
++3	🍌	banana
++3	🍍	pineapple
++3	🥭	mango
++3	🍎	red apple
++3	🍏	green apple
++3	🍐	pear
++3	🍑	peach
++3	🍒	cherries
++3	🍓	strawberry
++3	🫐	blueberries
++3	🥝	kiwi fruit
++3	🍅	tomato
++3	🫒	olive
++3	🥥	coconut
++3	🥑	avocado
++3	🍆	eggplant
++3	🥔	potato
++3	🥕	carrot
++3	🌽	ear of corn
++3	🌶️	hot pepper
++3	🫑	bell pepper
++3	🥒	cucumber
++3	🫝	pickle
++3	🥬	leafy green
++3	🥦	broccoli
++3	🧄	garlic
++3	🧅	onion
++3	🥜	peanuts
++3	🫘	beans
++3	🌰	chestnut
++3	🫚	ginger root
++3	🫛	pea pod
++3	🍄‍🟫	brown mushroom
++3	🫜	root vegetable
++3	🍞	bread
++3	🥐	croissant
++3	🥖	baguette bread
++3	🫓	flatbread
++3	🥨	pretzel
++3	🥯	bagel
++3	🥞	pancakes
++3	🧇	waffle
++3	🧀	cheese wedge
++3	🍖	meat on bone
++3	🍗	poultry leg
++3	🥩	cut of meat
++3	🥓	bacon
++3	🍔	hamburger
++3	🍟	french fries
++3	🍕	pizza
++3	🌭	hot dog
++3	🥪	sandwich
++3	🌮	taco
++3	🌯	burrito
++3	🫔	tamale
++3	🥙	stuffed flatbread
++3	🧆	falafel
++3	🥚	egg
++3	🍳	cooking
++3	🥘	shallow pan of food
++3	🍲	pot of food
++3	🫕	fondue
++3	🥣	bowl with spoon
++3	🥗	green salad
++3	🍿	popcorn
++3	🧈	butter
++3	🧂	salt
++3	🥫	canned food
++3	🍱	bento box
++3	🍘	rice cracker
++3	🍙	rice ball
++3	🍚	cooked rice
++3	🍛	curry rice
++3	🍜	steaming bowl
++3	🍝	spaghetti
++3	🍠	roasted sweet potato
++3	🍢	oden
++3	🍣	sushi
++3	🍤	fried shrimp
++3	🍥	fish cake with swirl
++3	🥮	moon cake
++3	🍡	dango
++3	🥟	dumpling
++3	🥠	fortune cookie
++3	🥡	takeout box
++3	🍦	soft ice cream
++3	🍧	shaved ice
++3	🍨	ice cream
++3	🍩	doughnut
++3	🍪	cookie
++3	🎂	birthday cake
++3	🍰	shortcake
++3	🧁	cupcake
++3	🥧	pie
++3	🍫	chocolate bar
++3	🍬	candy
++3	🍭	lollipop
++3	🍮	custard
++3	🍯	honey pot
++3	🍼	baby bottle
++3	🥛	glass of milk
++3	☕	hot beverage
++3	🫖	teapot
++3	🍵	teacup without handle
++3	🍶	sake
++3	🍾	bottle with popping cork
++3	🍷	wine glass
++3	🍸	cocktail glass
++3	🍹	tropical drink
++3	🍺	beer mug
++3	🍻	clinking beer mugs
++3	🥂	clinking glasses
++3	🥃	tumbler glass
++3	🫗	pouring liquid
++3	🥤	cup with straw
++3	🧋	bubble tea
++3	🧃	beverage box
++3	🧉	mate
++3	🧊	ice
++3	🥢	chopsticks
++3	🍽️	fork and knife with plate
++3	🍴	fork and knife
++3	🥄	spoon
++3	🔪	kitchen knife
++3	🫙	jar
++3	🏺	amphora
++4	🌍	globe showing Europe-Africa
++4	🌎	globe showing Americas
++4	🌏	globe showing Asia-Australia
++4	🌐	globe with meridians
++4	🗺️	world map
++4	🗾	map of Japan
++4	🧭	compass
++4	🏔️	snow-capped mountain
++4	⛰️	mountain
++4	🛘	landslide
++4	🌋	volcano
++4	🗻	mount fuji
++4	🏕️	camping
++4	🏖️	beach with umbrella
++4	🏜️	desert
++4	🏝️	desert island
++4	🏞️	national park
++4	🏟️	stadium
++4	🏛️	classical building
++4	🏗️	building construction
++4	🧱	brick
++4	🪨	rock
++4	🪵	wood
++4	🛖	hut
++4	🏘️	houses
++4	🏚️	derelict house
++4	🏠	house
++4	🏡	house with garden
++4	🏢	office building
++4	🏣	Japanese post office
++4	🏤	post office
++4	🏥	hospital
++4	🏦	bank
++4	🏨	hotel
++4	🏩	love hotel
++4	🏪	convenience store
++4	🏫	school
++4	🏬	department store
++4	🏭	factory
++4	🏯	Japanese castle
++4	🏰	castle
++4	💒	wedding
++4	🗼	Tokyo tower
++4	🗽	Statue of Liberty
++4	⛪	church
++4	🕌	mosque
++4	🛕	hindu temple
++4	🕍	synagogue
++4	⛩️	shinto shrine
++4	🕋	kaaba
++4	⛲	fountain
++4	⛺	tent
++4	🌁	foggy
++4	🌃	night with stars
++4	🏙️	cityscape
++4	🌄	sunrise over mountains
++4	🌅	sunrise
++4	🌆	cityscape at dusk
++4	🌇	sunset
++4	🌉	bridge at night
++4	♨️	hot springs
++4	🎠	carousel horse
++4	🛝	playground slide
++4	🎡	ferris wheel
++4	🎢	roller coaster
++4	💈	barber pole
++4	🎪	circus tent
++4	🚂	locomotive
++4	🚃	railway car
++4	🚄	high-speed train
++4	🚅	bullet train
++4	🚆	train
++4	🚇	metro
++4	🚈	light rail
++4	🚉	station
++4	🚊	tram
++4	🚝	monorail
++4	🚞	mountain railway
++4	🚋	tram car
++4	🚌	bus
++4	🚍	oncoming bus
++4	🚎	trolleybus
++4	🚐	minibus
++4	🚑	ambulance
++4	🚒	fire engine
++4	🚓	police car
++4	🚔	oncoming police car
++4	🚕	taxi
++4	🚖	oncoming taxi
++4	🚗	automobile
++4	🚘	oncoming automobile
++4	🚙	sport utility vehicle
++4	🛻	pickup truck
++4	🚚	delivery truck
++4	🚛	articulated lorry
++4	🚜	tractor
++4	🏎️	racing car
++4	🏍️	motorcycle
++4	🛵	motor scooter
++4	🦽	manual wheelchair
++4	🦼	motorized wheelchair
++4	🛺	auto rickshaw
++4	🚲	bicycle
++4	🛴	kick scooter
++4	🛹	skateboard
++4	🛼	roller skate
++4	🚏	bus stop
++4	🛣️	motorway
++4	🛤️	railway track
++4	🛢️	oil drum
++4	⛽	fuel pump
++4	🛞	wheel
++4	🚨	police car light
++4	🚥	horizontal traffic light
++4	🚦	vertical traffic light
++4	🛑	stop sign
++4	🚧	construction
++4	🛙	lighthouse
++4	⚓	anchor
++4	🛟	ring buoy
++4	⛵	sailboat
++4	🛶	canoe
++4	🚤	speedboat
++4	🛳️	passenger ship
++4	⛴️	ferry
++4	🛥️	motor boat
++4	🚢	ship
++4	✈️	airplane
++4	🛩️	small airplane
++4	🛫	airplane departure
++4	🛬	airplane arrival
++4	🪂	parachute
++4	💺	seat
++4	🚁	helicopter
++4	🚟	suspension railway
++4	🚠	mountain cableway
++4	🚡	aerial tramway
++4	🛰️	satellite
++4	🚀	rocket
++4	🛸	flying saucer
++4	🛎️	bellhop bell
++4	🧳	luggage
++4	⌛	hourglass done
++4	⏳	hourglass not done
++4	⌚	watch
++4	⏰	alarm clock
++4	⏱️	stopwatch
++4	⏲️	timer clock
++4	🕰️	mantelpiece clock
++4	🕛	twelve o’clock
++4	🕧	twelve-thirty
++4	🕐	one o’clock
++4	🕜	one-thirty
++4	🕑	two o’clock
++4	🕝	two-thirty
++4	🕒	three o’clock
++4	🕞	three-thirty
++4	🕓	four o’clock
++4	🕟	four-thirty
++4	🕔	five o’clock
++4	🕠	five-thirty
++4	🕕	six o’clock
++4	🕡	six-thirty
++4	🕖	seven o’clock
++4	🕢	seven-thirty
++4	🕗	eight o’clock
++4	🕣	eight-thirty
++4	🕘	nine o’clock
++4	🕤	nine-thirty
++4	🕙	ten o’clock
++4	🕥	ten-thirty
++4	🕚	eleven o’clock
++4	🕦	eleven-thirty
++4	🌑	new moon
++4	🌒	waxing crescent moon
++4	🌓	first quarter moon
++4	🌔	waxing gibbous moon
++4	🌕	full moon
++4	🌖	waning gibbous moon
++4	🌗	last quarter moon
++4	🌘	waning crescent moon
++4	🌙	crescent moon
++4	🌚	new moon face
++4	🌛	first quarter moon face
++4	🌜	last quarter moon face
++4	🌡️	thermometer
++4	☀️	sun
++4	🌝	full moon face
++4	🌞	sun with face
++4	🪐	ringed planet
++4	⭐	star
++4	🌟	glowing star
++4	🌠	shooting star
++4	🌌	milky way
++4	☁️	cloud
++4	⛅	sun behind cloud
++4	⛈️	cloud with lightning and rain
++4	🌤️	sun behind small cloud
++4	🌥️	sun behind large cloud
++4	🌦️	sun behind rain cloud
++4	🌧️	cloud with rain
++4	🌨️	cloud with snow
++4	🌩️	cloud with lightning
++4	🌪️	tornado
++4	🌫️	fog
++4	🌬️	wind face
++4	🌀	cyclone
++4	🌈	rainbow
++4	🌂	closed umbrella
++4	☂️	umbrella
++4	☔	umbrella with rain drops
++4	⛱️	umbrella on ground
++4	⚡	high voltage
++4	❄️	snowflake
++4	☃️	snowman
++4	⛄	snowman without snow
++4	☄️	comet
++4	🪋	meteor
++4	🔥	fire
++4	💧	droplet
++4	🌊	water wave
++5	🎃	jack-o-lantern
++5	🎄	Christmas tree
++5	🎆	fireworks
++5	🎇	sparkler
++5	🧨	firecracker
++5	✨	sparkles
++5	🎈	balloon
++5	🎉	party popper
++5	🎊	confetti ball
++5	🎋	tanabata tree
++5	🎍	pine decoration
++5	🎎	Japanese dolls
++5	🎏	carp streamer
++5	🎐	wind chime
++5	🎑	moon viewing ceremony
++5	🧧	red envelope
++5	🎀	ribbon
++5	🎁	wrapped gift
++5	🎗️	reminder ribbon
++5	🎟️	admission tickets
++5	🎫	ticket
++5	🎖️	military medal
++5	🏆	trophy
++5	🏅	sports medal
++5	🥇	1st place medal
++5	🥈	2nd place medal
++5	🥉	3rd place medal
++5	⚽	soccer ball
++5	⚾	baseball
++5	🥎	softball
++5	🏀	basketball
++5	🏐	volleyball
++5	🏈	american football
++5	🏉	rugby football
++5	🎾	tennis
++5	🥏	flying disc
++5	🎳	bowling
++5	🏏	cricket game
++5	🏑	field hockey
++5	🏒	ice hockey
++5	🥍	lacrosse
++5	🏓	ping pong
++5	🏸	badminton
++5	🥊	boxing glove
++5	🥋	martial arts uniform
++5	🥅	goal net
++5	⛳	flag in hole
++5	⛸️	ice skate
++5	🎣	fishing pole
++5	🤿	diving mask
++5	🎽	running shirt
++5	🎿	skis
++5	🛷	sled
++5	🥌	curling stone
++5	🎯	bullseye
++5	🪀	yo-yo
++5	🪁	kite
++5	🔫	water pistol
++5	🎱	pool 8 ball
++5	🔮	crystal ball
++5	🪄	magic wand
++5	🎮	video game
++5	🕹️	joystick
++5	🎰	slot machine
++5	🎲	game die
++5	🧩	puzzle piece
++5	🧸	teddy bear
++5	🪅	piñata
++5	🪩	mirror ball
++5	🪆	nesting dolls
++5	♠️	spade suit
++5	♥️	heart suit
++5	♦️	diamond suit
++5	♣️	club suit
++5	♟️	chess pawn
++5	🃏	joker
++5	🀄	mahjong red dragon
++5	🎴	flower playing cards
++5	🎭	performing arts
++5	🖼️	framed picture
++5	🎨	artist palette
++5	🧵	thread
++5	🪡	sewing needle
++5	🧶	yarn
++5	🪢	knot
++6	👓	glasses
++6	🕶️	sunglasses
++6	🥽	goggles
++6	🥼	lab coat
++6	🦺	safety vest
++6	👔	necktie
++6	👕	t-shirt
++6	👖	jeans
++6	🧣	scarf
++6	🧤	gloves
++6	🧥	coat
++6	🧦	socks
++6	👗	dress
++6	👘	kimono
++6	🥻	sari
++6	🩱	one-piece swimsuit
++6	🩲	briefs
++6	🩳	shorts
++6	👙	bikini
++6	👚	woman’s clothes
++6	🪭	folding hand fan
++6	👛	purse
++6	👜	handbag
++6	👝	clutch bag
++6	🛍️	shopping bags
++6	🎒	backpack
++6	🩴	thong sandal
++6	👞	man’s shoe
++6	👟	running shoe
++6	🥾	hiking boot
++6	🥿	flat shoe
++6	👠	high-heeled shoe
++6	👡	woman’s sandal
++6	🩰	ballet shoes
++6	👢	woman’s boot
++6	🪮	hair pick
++6	👑	crown
++6	👒	woman’s hat
++6	🎩	top hat
++6	🎓	graduation cap
++6	🧢	billed cap
++6	🪖	military helmet
++6	⛑️	rescue worker’s helmet
++6	📿	prayer beads
++6	💄	lipstick
++6	💍	ring
++6	💎	gem stone
++6	🔇	muted speaker
++6	🔈	speaker low volume
++6	🔉	speaker medium volume
++6	🔊	speaker high volume
++6	📢	loudspeaker
++6	📣	megaphone
++6	📯	postal horn
++6	🔔	bell
++6	🔕	bell with slash
++6	🎼	musical score
++6	🎵	musical note
++6	🎶	musical notes
++6	🎙️	studio microphone
++6	🎚️	level slider
++6	🎛️	control knobs
++6	🎤	microphone
++6	🎧	headphone
++6	📻	radio
++6	🎷	saxophone
++6	🎺	trumpet
++6	🪊	trombone
++6	🪗	accordion
++6	🎸	guitar
++6	🎹	musical keyboard
++6	🎻	violin
++6	🪕	banjo
++6	🥁	drum
++6	🪘	long drum
++6	🪇	maracas
++6	🪈	flute
++6	🪉	harp
++6	📱	mobile phone
++6	📲	mobile phone with arrow
++6	☎️	telephone
++6	📞	telephone receiver
++6	📟	pager
++6	📠	fax machine
++6	🔋	battery
++6	🪫	low battery
++6	🔌	electric plug
++6	💻	laptop
++6	🖥️	desktop computer
++6	🖨️	printer
++6	⌨️	keyboard
++6	🖱️	computer mouse
++6	🖲️	trackball
++6	💽	computer disk
++6	💾	floppy disk
++6	💿	optical disk
++6	📀	dvd
++6	🧮	abacus
++6	🎥	movie camera
++6	🎞️	film frames
++6	📽️	film projector
++6	🎬	clapper board
++6	📺	television
++6	📷	camera
++6	📸	camera with flash
++6	📹	video camera
++6	📼	videocassette
++6	🔍	magnifying glass tilted left
++6	🔎	magnifying glass tilted right
++6	🕯️	candle
++6	💡	light bulb
++6	🔦	flashlight
++6	🏮	red paper lantern
++6	🪔	diya lamp
++6	📔	notebook with decorative cover
++6	📕	closed book
++6	📖	open book
++6	📗	green book
++6	📘	blue book
++6	📙	orange book
++6	📚	books
++6	📓	notebook
++6	📒	ledger
++6	📃	page with curl
++6	📜	scroll
++6	📄	page facing up
++6	📰	newspaper
++6	🗞️	rolled-up newspaper
++6	📑	bookmark tabs
++6	🔖	bookmark
++6	🏷️	label
++6	🪙	coin
++6	💰	money bag
++6	🪎	treasure chest
++6	💴	yen banknote
++6	💵	dollar banknote
++6	💶	euro banknote
++6	💷	pound banknote
++6	💸	money with wings
++6	💳	credit card
++6	🧾	receipt
++6	💹	chart increasing with yen
++6	✉️	envelope
++6	📧	e-mail
++6	📨	incoming envelope
++6	📩	envelope with arrow
++6	📤	outbox tray
++6	📥	inbox tray
++6	📦	package
++6	📫	closed mailbox with raised flag
++6	📪	closed mailbox with lowered flag
++6	📬	open mailbox with raised flag
++6	📭	open mailbox with lowered flag
++6	📮	postbox
++6	🗳️	ballot box with ballot
++6	✏️	pencil
++6	✒️	black nib
++6	🖋️	fountain pen
++6	🖊️	pen
++6	🖌️	paintbrush
++6	🖍️	crayon
++6	📝	memo
++6	🪌	eraser
++6	💼	briefcase
++6	📁	file folder
++6	📂	open file folder
++6	🗂️	card index dividers
++6	📅	calendar
++6	📆	tear-off calendar
++6	🗒️	spiral notepad
++6	🗓️	spiral calendar
++6	📇	card index
++6	📈	chart increasing
++6	📉	chart decreasing
++6	📊	bar chart
++6	📋	clipboard
++6	📌	pushpin
++6	📍	round pushpin
++6	📎	paperclip
++6	🖇️	linked paperclips
++6	📏	straight ruler
++6	📐	triangular ruler
++6	✂️	scissors
++6	🗃️	card file box
++6	🗄️	file cabinet
++6	🗑️	wastebasket
++6	🔒	locked
++6	🔓	unlocked
++6	🔏	locked with pen
++6	🔐	locked with key
++6	🔑	key
++6	🗝️	old key
++6	🪍	net with handle
++6	🔨	hammer
++6	🪓	axe
++6	⛏️	pick
++6	⚒️	hammer and pick
++6	🛠️	hammer and wrench
++6	🗡️	dagger
++6	⚔️	crossed swords
++6	💣	bomb
++6	🪃	boomerang
++6	🏹	bow and arrow
++6	🛡️	shield
++6	🪚	carpentry saw
++6	🔧	wrench
++6	🪛	screwdriver
++6	🔩	nut and bolt
++6	⚙️	gear
++6	🗜️	clamp
++6	⚖️	balance scale
++6	🦯	white cane
++6	🔗	link
++6	⛓️‍💥	broken chain
++6	⛓️	chains
++6	🪝	hook
++6	🧰	toolbox
++6	🧲	magnet
++6	🪜	ladder
++6	🪏	shovel
++6	⚗️	alembic
++6	🧪	test tube
++6	🧫	petri dish
++6	🧬	dna
++6	🔬	microscope
++6	🔭	telescope
++6	📡	satellite antenna
++6	💉	syringe
++6	🩸	drop of blood
++6	💊	pill
++6	🩹	adhesive bandage
++6	🩼	crutch
++6	🩺	stethoscope
++6	🩻	x-ray
++6	🚪	door
++6	🛗	elevator
++6	🪞	mirror
++6	🪟	window
++6	🛏️	bed
++6	🛋️	couch and lamp
++6	🪑	chair
++6	🚽	toilet
++6	🪠	plunger
++6	🚿	shower
++6	🛁	bathtub
++6	🪤	mouse trap
++6	🪒	razor
++6	🧴	lotion bottle
++6	🧷	safety pin
++6	🧹	broom
++6	🧺	basket
++6	🧻	roll of paper
++6	🪣	bucket
++6	🧼	soap
++6	🫧	bubbles
++6	🪥	toothbrush
++6	🧽	sponge
++6	🧯	fire extinguisher
++6	🛒	shopping cart
++6	🚬	cigarette
++6	⚰️	coffin
++6	🪦	headstone
++6	⚱️	funeral urn
++6	🧿	nazar amulet
++6	🪬	hamsa
++6	🗿	moai
++6	🪧	placard
++6	🪪	identification card
++7	🏧	ATM sign
++7	🚮	litter in bin sign
++7	🚰	potable water
++7	♿	wheelchair symbol
++7	🚹	men’s room
++7	🚺	women’s room
++7	🚻	restroom
++7	🚼	baby symbol
++7	🚾	water closet
++7	🛂	passport control
++7	🛃	customs
++7	🛄	baggage claim
++7	🛅	left luggage
++7	⚠️	warning
++7	🚸	children crossing
++7	⛔	no entry
++7	🚫	prohibited
++7	🚳	no bicycles
++7	🚭	no smoking
++7	🚯	no littering
++7	🚱	non-potable water
++7	🚷	no pedestrians
++7	📵	no mobile phones
++7	🔞	no one under eighteen
++7	☢️	radioactive
++7	☣️	biohazard
++7	⬆️	up arrow
++7	↗️	up-right arrow
++7	➡️	right arrow
++7	↘️	down-right arrow
++7	⬇️	down arrow
++7	↙️	down-left arrow
++7	⬅️	left arrow
++7	↖️	up-left arrow
++7	↕️	up-down arrow
++7	↔️	left-right arrow
++7	↩️	right arrow curving left
++7	↪️	left arrow curving right
++7	⤴️	right arrow curving up
++7	⤵️	right arrow curving down
++7	🔃	clockwise vertical arrows
++7	🔄	counterclockwise arrows button
++7	🔙	BACK arrow
++7	🔚	END arrow
++7	🔛	ON! arrow
++7	🔜	SOON arrow
++7	🔝	TOP arrow
++7	🛐	place of worship
++7	⚛️	atom symbol
++7	🕉️	om
++7	✡️	star of David
++7	☸️	wheel of dharma
++7	☯️	yin yang
++7	✝️	latin cross
++7	☦️	orthodox cross
++7	☪️	star and crescent
++7	☮️	peace symbol
++7	🕎	menorah
++7	🔯	dotted six-pointed star
++7	🪯	khanda
++7	♈	Aries
++7	♉	Taurus
++7	♊	Gemini
++7	♋	Cancer
++7	♌	Leo
++7	♍	Virgo
++7	♎	Libra
++7	♏	Scorpio
++7	♐	Sagittarius
++7	♑	Capricorn
++7	♒	Aquarius
++7	♓	Pisces
++7	⛎	Ophiuchus
++7	🔀	shuffle tracks button
++7	🔁	repeat button
++7	🔂	repeat single button
++7	▶️	play button
++7	⏩	fast-forward button
++7	⏭️	next track button
++7	⏯️	play or pause button
++7	◀️	reverse button
++7	⏪	fast reverse button
++7	⏮️	last track button
++7	🔼	upwards button
++7	⏫	fast up button
++7	🔽	downwards button
++7	⏬	fast down button
++7	⏸️	pause button
++7	⏹️	stop button
++7	⏺️	record button
++7	⏏️	eject button
++7	🎦	cinema
++7	🔅	dim button
++7	🔆	bright button
++7	📶	antenna bars
++7	🛜	wireless
++7	📳	vibration mode
++7	📴	mobile phone off
++7	♀️	female sign
++7	♂️	male sign
++7	⚧️	transgender symbol
++7	✖️	multiply
++7	➕	plus
++7	➖	minus
++7	➗	divide
++7	🟰	heavy equals sign
++7	♾️	infinity
++7	‼️	double exclamation mark
++7	⁉️	exclamation question mark
++7	❓	red question mark
++7	❔	white question mark
++7	❕	white exclamation mark
++7	❗	red exclamation mark
++7	〰️	wavy dash
++7	💱	currency exchange
++7	💲	heavy dollar sign
++7	⚕️	medical symbol
++7	♻️	recycling symbol
++7	⚜️	fleur-de-lis
++7	🔱	trident emblem
++7	📛	name badge
++7	🔰	Japanese symbol for beginner
++7	⭕	hollow red circle
++7	✅	check mark button
++7	☑️	check box with check
++7	✔️	check mark
++7	❌	cross mark
++7	❎	cross mark button
++7	➰	curly loop
++7	➿	double curly loop
++7	〽️	part alternation mark
++7	✳️	eight-spoked asterisk
++7	✴️	eight-pointed star
++7	❇️	sparkle
++7	©️	copyright
++7	®️	registered
++7	™️	trade mark
++7	🫟	splatter
++7	#️⃣	keycap: #
++7	*️⃣	keycap: *
++7	0️⃣	keycap: 0
++7	1️⃣	keycap: 1
++7	2️⃣	keycap: 2
++7	3️⃣	keycap: 3
++7	4️⃣	keycap: 4
++7	5️⃣	keycap: 5
++7	6️⃣	keycap: 6
++7	7️⃣	keycap: 7
++7	8️⃣	keycap: 8
++7	9️⃣	keycap: 9
++7	🔟	keycap: 10
++7	🔠	input latin uppercase
++7	🔡	input latin lowercase
++7	🔢	input numbers
++7	🔣	input symbols
++7	🔤	input latin letters
++7	🅰️	A button (blood type)
++7	🆎	AB button (blood type)
++7	🅱️	B button (blood type)
++7	🆑	CL button
++7	🆒	COOL button
++7	🆓	FREE button
++7	ℹ️	information
++7	🆔	ID button
++7	Ⓜ️	circled M
++7	🆕	NEW button
++7	🆖	NG button
++7	🅾️	O button (blood type)
++7	🆗	OK button
++7	🅿️	P button
++7	🆘	SOS button
++7	🆙	UP! button
++7	🆚	VS button
++7	🈁	Japanese “here” button
++7	🈂️	Japanese “service charge” button
++7	🈷️	Japanese “monthly amount” button
++7	🈶	Japanese “not free of charge” button
++7	🈯	Japanese “reserved” button
++7	🉐	Japanese “bargain” button
++7	🈹	Japanese “discount” button
++7	🈚	Japanese “free of charge” button
++7	🈲	Japanese “prohibited” button
++7	🉑	Japanese “acceptable” button
++7	🈸	Japanese “application” button
++7	🈴	Japanese “passing grade” button
++7	🈳	Japanese “vacancy” button
++7	㊗️	Japanese “congratulations” button
++7	㊙️	Japanese “secret” button
++7	🈺	Japanese “open for business” button
++7	🈵	Japanese “no vacancy” button
++7	🔴	red circle
++7	🟠	orange circle
++7	🟡	yellow circle
++7	🟢	green circle
++7	🔵	blue circle
++7	🟣	purple circle
++7	🟤	brown circle
++7	⚫	black circle
++7	⚪	white circle
++7	🟥	red square
++7	🟧	orange square
++7	🟨	yellow square
++7	🟩	green square
++7	🟦	blue square
++7	🟪	purple square
++7	🟫	brown square
++7	⬛	black large square
++7	⬜	white large square
++7	◼️	black medium square
++7	◻️	white medium square
++7	◾	black medium-small square
++7	◽	white medium-small square
++7	▪️	black small square
++7	▫️	white small square
++7	🔶	large orange diamond
++7	🔷	large blue diamond
++7	🔸	small orange diamond
++7	🔹	small blue diamond
++7	🔺	red triangle pointed up
++7	🔻	red triangle pointed down
++7	💠	diamond with a dot
++7	🔘	radio button
++7	🔳	white square button
++7	🔲	black square button
++8	🏁	chequered flag
++8	🚩	triangular flag
++8	🎌	crossed flags
++8	🏴	black flag
++8	🏳️	white flag
++8	🏳️‍🌈	rainbow flag
++8	🏳️‍⚧️	transgender flag
++8	🏴‍☠️	pirate flag
++8	🇦🇨	flag: Ascension Island
++8	🇦🇩	flag: Andorra
++8	🇦🇪	flag: United Arab Emirates
++8	🇦🇫	flag: Afghanistan
++8	🇦🇬	flag: Antigua & Barbuda
++8	🇦🇮	flag: Anguilla
++8	🇦🇱	flag: Albania
++8	🇦🇲	flag: Armenia
++8	🇦🇴	flag: Angola
++8	🇦🇶	flag: Antarctica
++8	🇦🇷	flag: Argentina
++8	🇦🇸	flag: American Samoa
++8	🇦🇹	flag: Austria
++8	🇦🇺	flag: Australia
++8	🇦🇼	flag: Aruba
++8	🇦🇽	flag: Åland Islands
++8	🇦🇿	flag: Azerbaijan
++8	🇧🇦	flag: Bosnia & Herzegovina
++8	🇧🇧	flag: Barbados
++8	🇧🇩	flag: Bangladesh
++8	🇧🇪	flag: Belgium
++8	🇧🇫	flag: Burkina Faso
++8	🇧🇬	flag: Bulgaria
++8	🇧🇭	flag: Bahrain
++8	🇧🇮	flag: Burundi
++8	🇧🇯	flag: Benin
++8	🇧🇱	flag: St. Barthélemy
++8	🇧🇲	flag: Bermuda
++8	🇧🇳	flag: Brunei
++8	🇧🇴	flag: Bolivia
++8	🇧🇶	flag: Caribbean Netherlands
++8	🇧🇷	flag: Brazil
++8	🇧🇸	flag: Bahamas
++8	🇧🇹	flag: Bhutan
++8	🇧🇻	flag: Bouvet Island
++8	🇧🇼	flag: Botswana
++8	🇧🇾	flag: Belarus
++8	🇧🇿	flag: Belize
++8	🇨🇦	flag: Canada
++8	🇨🇨	flag: Cocos (Keeling) Islands
++8	🇨🇩	flag: Congo - Kinshasa
++8	🇨🇫	flag: Central African Republic
++8	🇨🇬	flag: Congo - Brazzaville
++8	🇨🇭	flag: Switzerland
++8	🇨🇮	flag: Côte d’Ivoire
++8	🇨🇰	flag: Cook Islands
++8	🇨🇱	flag: Chile
++8	🇨🇲	flag: Cameroon
++8	🇨🇳	flag: China
++8	🇨🇴	flag: Colombia
++8	🇨🇵	flag: Clipperton Island
++8	🇨🇶	flag: Sark
++8	🇨🇷	flag: Costa Rica
++8	🇨🇺	flag: Cuba
++8	🇨🇻	flag: Cape Verde
++8	🇨🇼	flag: Curaçao
++8	🇨🇽	flag: Christmas Island
++8	🇨🇾	flag: Cyprus
++8	🇨🇿	flag: Czechia
++8	🇩🇪	flag: Germany
++8	🇩🇬	flag: Diego Garcia
++8	🇩🇯	flag: Djibouti
++8	🇩🇰	flag: Denmark
++8	🇩🇲	flag: Dominica
++8	🇩🇴	flag: Dominican Republic
++8	🇩🇿	flag: Algeria
++8	🇪🇦	flag: Ceuta & Melilla
++8	🇪🇨	flag: Ecuador
++8	🇪🇪	flag: Estonia
++8	🇪🇬	flag: Egypt
++8	🇪🇭	flag: Western Sahara
++8	🇪🇷	flag: Eritrea
++8	🇪🇸	flag: Spain
++8	🇪🇹	flag: Ethiopia
++8	🇪🇺	flag: European Union
++8	🇫🇮	flag: Finland
++8	🇫🇯	flag: Fiji
++8	🇫🇰	flag: Falkland Islands
++8	🇫🇲	flag: Micronesia
++8	🇫🇴	flag: Faroe Islands
++8	🇫🇷	flag: France
++8	🇬🇦	flag: Gabon
++8	🇬🇧	flag: United Kingdom
++8	🇬🇩	flag: Grenada
++8	🇬🇪	flag: Georgia
++8	🇬🇫	flag: French Guiana
++8	🇬🇬	flag: Guernsey
++8	🇬🇭	flag: Ghana
++8	🇬🇮	flag: Gibraltar
++8	🇬🇱	flag: Greenland
++8	🇬🇲	flag: Gambia
++8	🇬🇳	flag: Guinea
++8	🇬🇵	flag: Guadeloupe
++8	🇬🇶	flag: Equatorial Guinea
++8	🇬🇷	flag: Greece
++8	🇬🇸	flag: South Georgia & South Sandwich Islands
++8	🇬🇹	flag: Guatemala
++8	🇬🇺	flag: Guam
++8	🇬🇼	flag: Guinea-Bissau
++8	🇬🇾	flag: Guyana
++8	🇭🇰	flag: Hong Kong SAR China
++8	🇭🇲	flag: Heard Island & McDonald Islands
++8	🇭🇳	flag: Honduras
++8	🇭🇷	flag: Croatia
++8	🇭🇹	flag: Haiti
++8	🇭🇺	flag: Hungary
++8	🇮🇨	flag: Canary Islands
++8	🇮🇩	flag: Indonesia
++8	🇮🇪	flag: Ireland
++8	🇮🇱	flag: Israel
++8	🇮🇲	flag: Isle of Man
++8	🇮🇳	flag: India
++8	🇮🇴	flag: British Indian Ocean Territory
++8	🇮🇶	flag: Iraq
++8	🇮🇷	flag: Iran
++8	🇮🇸	flag: Iceland
++8	🇮🇹	flag: Italy
++8	🇯🇪	flag: Jersey
++8	🇯🇲	flag: Jamaica
++8	🇯🇴	flag: Jordan
++8	🇯🇵	flag: Japan
++8	🇰🇪	flag: Kenya
++8	🇰🇬	flag: Kyrgyzstan
++8	🇰🇭	flag: Cambodia
++8	🇰🇮	flag: Kiribati
++8	🇰🇲	flag: Comoros
++8	🇰🇳	flag: St. Kitts & Nevis
++8	🇰🇵	flag: North Korea
++8	🇰🇷	flag: South Korea
++8	🇰🇼	flag: Kuwait
++8	🇰🇾	flag: Cayman Islands
++8	🇰🇿	flag: Kazakhstan
++8	🇱🇦	flag: Laos
++8	🇱🇧	flag: Lebanon
++8	🇱🇨	flag: St. Lucia
++8	🇱🇮	flag: Liechtenstein
++8	🇱🇰	flag: Sri Lanka
++8	🇱🇷	flag: Liberia
++8	🇱🇸	flag: Lesotho
++8	🇱🇹	flag: Lithuania
++8	🇱🇺	flag: Luxembourg
++8	🇱🇻	flag: Latvia
++8	🇱🇾	flag: Libya
++8	🇲🇦	flag: Morocco
++8	🇲🇨	flag: Monaco
++8	🇲🇩	flag: Moldova
++8	🇲🇪	flag: Montenegro
++8	🇲🇫	flag: St. Martin
++8	🇲🇬	flag: Madagascar
++8	🇲🇭	flag: Marshall Islands
++8	🇲🇰	flag: North Macedonia
++8	🇲🇱	flag: Mali
++8	🇲🇲	flag: Myanmar (Burma)
++8	🇲🇳	flag: Mongolia
++8	🇲🇴	flag: Macao SAR China
++8	🇲🇵	flag: Northern Mariana Islands
++8	🇲🇶	flag: Martinique
++8	🇲🇷	flag: Mauritania
++8	🇲🇸	flag: Montserrat
++8	🇲🇹	flag: Malta
++8	🇲🇺	flag: Mauritius
++8	🇲🇻	flag: Maldives
++8	🇲🇼	flag: Malawi
++8	🇲🇽	flag: Mexico
++8	🇲🇾	flag: Malaysia
++8	🇲🇿	flag: Mozambique
++8	🇳🇦	flag: Namibia
++8	🇳🇨	flag: New Caledonia
++8	🇳🇪	flag: Niger
++8	🇳🇫	flag: Norfolk Island
++8	🇳🇬	flag: Nigeria
++8	🇳🇮	flag: Nicaragua
++8	🇳🇱	flag: Netherlands
++8	🇳🇴	flag: Norway
++8	🇳🇵	flag: Nepal
++8	🇳🇷	flag: Nauru
++8	🇳🇺	flag: Niue
++8	🇳🇿	flag: New Zealand
++8	🇴🇲	flag: Oman
++8	🇵🇦	flag: Panama
++8	🇵🇪	flag: Peru
++8	🇵🇫	flag: French Polynesia
++8	🇵🇬	flag: Papua New Guinea
++8	🇵🇭	flag: Philippines
++8	🇵🇰	flag: Pakistan
++8	🇵🇱	flag: Poland
++8	🇵🇲	flag: St. Pierre & Miquelon
++8	🇵🇳	flag: Pitcairn Islands
++8	🇵🇷	flag: Puerto Rico
++8	🇵🇸	flag: Palestinian Territories
++8	🇵🇹	flag: Portugal
++8	🇵🇼	flag: Palau
++8	🇵🇾	flag: Paraguay
++8	🇶🇦	flag: Qatar
++8	🇷🇪	flag: Réunion
++8	🇷🇴	flag: Romania
++8	🇷🇸	flag: Serbia
++8	🇷🇺	flag: Russia
++8	🇷🇼	flag: Rwanda
++8	🇸🇦	flag: Saudi Arabia
++8	🇸🇧	flag: Solomon Islands
++8	🇸🇨	flag: Seychelles
++8	🇸🇩	flag: Sudan
++8	🇸🇪	flag: Sweden
++8	🇸🇬	flag: Singapore
++8	🇸🇭	flag: St. Helena, Ascension & Tristan da Cunha
++8	🇸🇮	flag: Slovenia
++8	🇸🇯	flag: Svalbard & Jan Mayen
++8	🇸🇰	flag: Slovakia
++8	🇸🇱	flag: Sierra Leone
++8	🇸🇲	flag: San Marino
++8	🇸🇳	flag: Senegal
++8	🇸🇴	flag: Somalia
++8	🇸🇷	flag: Suriname
++8	🇸🇸	flag: South Sudan
++8	🇸🇹	flag: São Tomé & Príncipe
++8	🇸🇻	flag: El Salvador
++8	🇸🇽	flag: Sint Maarten
++8	🇸🇾	flag: Syria
++8	🇸🇿	flag: Eswatini
++8	🇹🇦	flag: Tristan da Cunha
++8	🇹🇨	flag: Turks & Caicos Islands
++8	🇹🇩	flag: Chad
++8	🇹🇫	flag: French Southern and Antarctic Lands
++8	🇹🇬	flag: Togo
++8	🇹🇭	flag: Thailand
++8	🇹🇯	flag: Tajikistan
++8	🇹🇰	flag: Tokelau
++8	🇹🇱	flag: Timor-Leste
++8	🇹🇲	flag: Turkmenistan
++8	🇹🇳	flag: Tunisia
++8	🇹🇴	flag: Tonga
++8	🇹🇷	flag: Türkiye
++8	🇹🇹	flag: Trinidad & Tobago
++8	🇹🇻	flag: Tuvalu
++8	🇹🇼	flag: Taiwan
++8	🇹🇿	flag: Tanzania
++8	🇺🇦	flag: Ukraine
++8	🇺🇬	flag: Uganda
++8	🇺🇲	flag: U.S. Outlying Islands
++8	🇺🇳	flag: United Nations
++8	🇺🇸	flag: United States
++8	🇺🇾	flag: Uruguay
++8	🇺🇿	flag: Uzbekistan
++8	🇻🇦	flag: Vatican City
++8	🇻🇨	flag: St. Vincent & Grenadines
++8	🇻🇪	flag: Venezuela
++8	🇻🇬	flag: British Virgin Islands
++8	🇻🇮	flag: U.S. Virgin Islands
++8	🇻🇳	flag: Vietnam
++8	🇻🇺	flag: Vanuatu
++8	🇼🇫	flag: Wallis & Futuna
++8	🇼🇸	flag: Samoa
++8	🇽🇰	flag: Kosovo
++8	🇾🇪	flag: Yemen
++8	🇾🇹	flag: Mayotte
++8	🇿🇦	flag: South Africa
++8	🇿🇲	flag: Zambia
++8	🇿🇼	flag: Zimbabwe
++8	🏴󠁧󠁢󠁥󠁮󠁧󠁿	flag: England
++8	🏴󠁧󠁢󠁳󠁣󠁴󠁿	flag: Scotland
++8	🏴󠁧󠁢󠁷󠁬󠁳󠁿	flag: Wales
+diff --git a/sources/khiankrub/crates/ui-egui/src/emoji_picker.rs b/sources/khiankrub/crates/ui-egui/src/emoji_picker.rs
+new file mode 100644
+index 0000000..5f19469
+--- /dev/null
++++ b/sources/khiankrub/crates/ui-egui/src/emoji_picker.rs
+@@ -0,0 +1,442 @@
++//! Insert › Emoji: a picker of colour emoji.
++//!
++//! A search box, a row of the emoji used last and a tab for each group (smileys, people, animals,
++//! food, travel, activities, objects, symbols, flags), then the grid of the group. A click puts the
++//! emoji in the text at the caret (`insert.emoji`, in the colour emoji font).
++//!
++//! egui draws text in one colour, so the picker draws each emoji the way the page does: the emoji
++//! is shaped in the colour emoji font and the document renderer paints it (COLR, sbix and CBDT
++//! tables) into a small image, kept as a texture while the window lives. Only the rows on screen
++//! are drawn, a few new images per frame. The list is Unicode's (`emoji_data.tsv`) without the
++//! emoji the installed font cannot draw: newer than the font, or with no glyph for a sequence (the
++//! flags on Windows, which draws them as two letters).
++
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, OnceLock};
++
++use egui::{Color32, Rect, Sense, TextureHandle, TextureId, Ui, pos2, vec2};
++use serde_json::json;
++use wordcraft_fonts::{COLOR_EMOJI_FAMILIES, FaceRef, FontDb, FontFace};
++use wordcraft_layout::display::Draw;
++
++use crate::WordApp;
++use crate::theme::Tokens;
++
++/// Unicode's emoji (fully-qualified, no skin tones): group index, emoji, English name.
++const DATA: &str = include_str!("emoji_data.tsv");
++
++/// The groups, in the data's order; `tl!` translates the names (tabs' tooltips).
++const GROUPS: [&str; 9] =
++    ["Smileys & Emotion", "People & Body", "Animals & Nature", "Food & Drink", "Travel & Places", "Activities", "Objects", "Symbols", "Flags"];
++
++/// Emoji per row, and a cell's side in points.
++const COLS: usize = 9;
++const CELL: f32 = 34.0;
++/// Rows of the grid on show at once.
++const ROWS_SHOWN: f32 = 7.0;
++/// The emoji used last kept (two rows of the grid).
++const RECENT_MAX: usize = 2 * COLS;
++/// New images drawn per frame: the first opening fills in over a few frames, not in one stall.
++const NEW_IMAGES_PER_FRAME: usize = 24;
++
++#[derive(Clone, Copy)]
++struct Entry {
++    group: usize,
++    text: &'static str,
++    name: &'static str,
++}
++
++/// The emoji the installed fonts can draw, and the face that draws them.
++struct Catalog {
++    entries: Vec<Entry>,
++    /// The colour emoji face, when one is installed: it draws every emoji. Without one each emoji
++    /// takes the font fallback's face (black and white).
++    colour: Option<Arc<FontFace>>,
++}
++
++fn catalog() -> &'static Catalog {
++    static CATALOG: OnceLock<Catalog> = OnceLock::new();
++    CATALOG.get_or_init(build_catalog)
++}
++
++fn build_catalog() -> Catalog {
++    let db = FontDb::global();
++    let colour = COLOR_EMOJI_FAMILIES
++        .iter()
++        .copied()
++        .find(|f| db.has_family(f))
++        .map(|f| db.face(f, "Regular"))
++        .filter(|face| wordcraft_fonts::is_color_emoji_family(&face.family));
++    let mut catalog = Catalog { entries: Vec::new(), colour };
++    for line in DATA.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
++        let mut cols = line.split('\t');
++        let (Some(group), Some(text), Some(name)) = (cols.next(), cols.next(), cols.next()) else { continue };
++        let Ok(group) = group.trim().parse::<usize>() else { continue };
++        if group >= GROUPS.len() {
++            continue;
++        }
++        let entry = Entry { group, text, name: name.trim() };
++        if face_for(&catalog, text).is_some_and(|f| drawable(&f, text)) {
++            catalog.entries.push(entry);
++        }
++    }
++    catalog
++}
++
++/// The face that draws `text`: the colour emoji face, else the fallback's for its first character.
++fn face_for(catalog: &Catalog, text: &str) -> Option<Arc<FontFace>> {
++    if let Some(face) = &catalog.colour {
++        return Some(face.clone());
++    }
++    FontDb::global().fallback_for(text.chars().next()?, u32::MAX)
++}
++
++/// Whether `face` draws `text` as one glyph with an outline or picture of its own: no missing glyph
++/// (a character the font lacks), and no sequence that falls apart into its parts (a flag as two
++/// letters, a newer family of people as separate faces).
++fn drawable(face: &FontFace, text: &str) -> bool {
++    let shaped = wordcraft_fonts::shape(face, text, &[], |c| c);
++    let mut shown = shaped.iter().filter(|g| g.x_advance != 0);
++    matches!((shown.next(), shown.next()), (Some(g), None) if g.gid != 0)
++}
++
++/// One emoji drawn in colour by the document renderer on a transparent square, its picture centred
++/// (a small one stays small). None when it cannot be drawn.
++fn render(face: &Arc<FontFace>, text: &str) -> Option<egui::ColorImage> {
++    const EM: f32 = 40.0;
++    let shaped = wordcraft_fonts::shape(face, text, &[], |c| c);
++    if shaped.is_empty() || face.upem <= 0.0 {
++        return None;
++    }
++    let k = EM / face.upem as f32;
++    let mut x = 0.0_f32;
++    let mut glyphs = Vec::with_capacity(shaped.len());
++    for g in &shaped {
++        glyphs.push((g.gid, x + g.x_offset as f32 * k, EM - g.y_offset as f32 * k));
++        x += g.x_advance as f32 * k;
++    }
++    let item = Draw::Glyphs {
++        face: FaceRef::of(face),
++        size: EM,
++        glyphs,
++        color: wordcraft_doc::Rgb(0, 0, 0),
++        alpha: 1.0,
++        synth_bold: false,
++        synth_italic: false,
++        text: text.to_string(),
++        link: None,
++        ranges: Vec::new(),
++        text_bg: None,
++    };
++    // A window a little taller than the em, centred on the glyphs' advance.
++    let cell = EM * 1.45;
++    let (left, top) = ((x - cell) / 2.0, EM - EM * 1.1);
++    let px = TEXTURE_PX / cell;
++    let image = wordcraft_render::render_items(&wordcraft_doc::Document::new(), &[item], left, top, cell, cell, px, &Default::default());
++    let (w, h) = (image.width as usize, image.height as usize);
++    let rgba = image.to_straight();
++    if w == 0 || h == 0 || rgba.len() != w * h * 4 {
++        return None;
++    }
++    // Centre what was drawn: where its pixels are, not where the advance puts them.
++    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
++    for (i, px) in rgba.chunks_exact(4).enumerate() {
++        if px[3] > 8 {
++            let (cx, cy) = (i % w, i / w);
++            (x0, y0, x1, y1) = (x0.min(cx), y0.min(cy), x1.max(cx), y1.max(cy));
++        }
++    }
++    if x1 < x0 || y1 < y0 {
++        return None;
++    }
++    let shift_x = (w as i64 - 1 - (x0 + x1) as i64) / 2;
++    let shift_y = (h as i64 - 1 - (y0 + y1) as i64) / 2;
++    let mut out = vec![0_u8; w * h * 4];
++    for sy in y0..=y1 {
++        for sx in x0..=x1 {
++            let (dx, dy) = (sx as i64 + shift_x, sy as i64 + shift_y);
++            if dx < 0 || dy < 0 || dx >= w as i64 || dy >= h as i64 {
++                continue;
++            }
++            let (s, d) = ((sy * w + sx) * 4, (dy as usize * w + dx as usize) * 4);
++            out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
++        }
++    }
++    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &out))
++}
++
++/// The side of the images, in pixels.
++const TEXTURE_PX: f32 = 64.0;
++
++type Textures = Arc<Mutex<HashMap<&'static str, Option<TextureHandle>>>>;
++
++/// The images drawn so far in this window (an entry with no image: it could not be drawn).
++fn textures(ctx: &egui::Context) -> Textures {
++    ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::new("emoji_picker_textures"), Textures::default).clone())
++}
++
++/// The image of `entry`, drawing it now if `budget` allows; None while it waits for its turn.
++fn texture(ctx: &egui::Context, entry: &Entry, budget: &mut usize) -> Option<TextureId> {
++    let store = textures(ctx);
++    let mut map = store.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(known) = map.get(entry.text) {
++        return known.as_ref().map(TextureHandle::id);
++    }
++    if *budget == 0 {
++        ctx.request_repaint();
++        return None;
++    }
++    *budget -= 1;
++    let image = face_for(catalog(), entry.text).and_then(|face| render(&face, entry.text));
++    let handle = image.map(|i| ctx.load_texture(format!("emoji-{}", entry.text), i, egui::TextureOptions::LINEAR));
++    let id = handle.as_ref().map(TextureHandle::id);
++    map.insert(entry.text, handle);
++    id
++}
++
++fn recent_id() -> egui::Id {
++    egui::Id::new("emoji_picker_recent")
++}
++
++/// The emoji used last, newest first (remembered between sessions).
++fn recent(ctx: &egui::Context) -> Vec<String> {
++    ctx.data_mut(|d| d.get_persisted::<Vec<String>>(recent_id())).unwrap_or_default()
++}
++
++fn remember(ctx: &egui::Context, text: &str) {
++    let mut list = recent(ctx);
++    list.retain(|r| r != text);
++    list.insert(0, text.to_string());
++    list.truncate(RECENT_MAX);
++    ctx.data_mut(|d| d.insert_persisted(recent_id(), list));
++}
++
++/// The entries whose names have every word of `query` (case does not matter).
++fn search<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
++    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
++    entries.iter().filter(|e| words.iter().all(|w| e.name.contains(w.as_str()))).collect()
++}
++
++/// One cell: the emoji's image, a highlight under the pointer, its name as the tooltip. True if clicked.
++fn cell(ui: &mut Ui, t: &Tokens, entry: &Entry, budget: &mut usize) -> bool {
++    let (r, resp) = ui.allocate_exact_size(vec2(CELL, CELL), Sense::click());
++    if resp.hovered() {
++        ui.painter().rect_filled(r.shrink(1.0), 5.0, t.hover);
++    }
++    if let Some(id) = texture(ui.ctx(), entry, budget) {
++        let img = Rect::from_center_size(r.center(), vec2(CELL - 8.0, CELL - 8.0));
++        ui.painter().image(id, img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
++    }
++    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, entry.name));
++    resp.on_hover_text(entry.name).clicked()
++}
++
++/// The menu under Insert › Emoji: search, recent, group tabs and the grid.
++pub(crate) fn menu(ui: &mut Ui, app: &mut WordApp) {
++    let ctx = ui.ctx().clone();
++    let t = Tokens::get(&ctx);
++    let cat = catalog();
++    ui.set_width(COLS as f32 * CELL + 6.0);
++    let key = |name: &str| egui::Id::new(("emoji_picker", name));
++    let mut query: String = ui.data(|d| d.get_temp(key("query"))).unwrap_or_default();
++    let mut group: usize = ui.data(|d| d.get_temp(key("group"))).unwrap_or(0);
++
++    let field = egui::TextEdit::singleline(&mut query).hint_text(tl!("Search emoji")).desired_width(f32::INFINITY).show(ui);
++    // A fresh opening (the menu was not drawn the frame before): type to search at once.
++    let frame = ctx.cumulative_frame_nr();
++    let last: u64 = ui.data(|d| d.get_temp(key("frame"))).unwrap_or(0);
++    if frame > last + 2 {
++        field.response.request_focus();
++    }
++    ui.data_mut(|d| d.insert_temp(key("frame"), frame));
++    ui.add_space(4.0);
++
++    let mut budget = NEW_IMAGES_PER_FRAME;
++    let mut picked: Option<&'static str> = None;
++    let searching = !query.trim().is_empty();
++    if !searching {
++        let used = recent(&ctx);
++        let used: Vec<&Entry> = used.iter().filter_map(|r| cat.entries.iter().find(|e| e.text == r)).collect();
++        if !used.is_empty() {
++            ui.label(egui::RichText::new(tl!("Recent")).small().color(t.text_dim));
++            for row in used.chunks(COLS) {
++                ui.horizontal(|ui| {
++                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
++                    for e in row {
++                        if cell(ui, &t, e, &mut budget) {
++                            picked = Some(e.text);
++                        }
++                    }
++                });
++            }
++            ui.add_space(4.0);
++        }
++        // The groups, each by its first emoji (its own budget: the tabs always draw at once).
++        let mut tab_budget = GROUPS.len();
++        ui.horizontal(|ui| {
++            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
++            for (g, name) in GROUPS.iter().enumerate() {
++                let Some(first) = cat.entries.iter().find(|e| e.group == g) else { continue };
++                let (r, resp) = ui.allocate_exact_size(vec2(CELL, 30.0), Sense::click());
++                if group == g {
++                    ui.painter().rect_filled(r.shrink(1.0), 5.0, t.checked);
++                } else if resp.hovered() {
++                    ui.painter().rect_filled(r.shrink(1.0), 5.0, t.hover);
++                }
++                if let Some(id) = texture(&ctx, first, &mut tab_budget) {
++                    let img = Rect::from_center_size(r.center(), vec2(22.0, 22.0));
++                    ui.painter().image(id, img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
++                }
++                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, group == g, tl!(*name)));
++                if resp.on_hover_text(tl!(*name)).clicked() {
++                    group = g;
++                }
++            }
++        });
++        ui.add_space(2.0);
++    }
++
++    let list: Vec<&Entry> = if searching { search(&cat.entries, &query) } else { cat.entries.iter().filter(|e| e.group == group).collect() };
++    if list.is_empty() {
++        ui.add_space(8.0);
++        ui.label(egui::RichText::new(tl!("No emoji found")).color(t.text_dim));
++        ui.add_space(8.0);
++    } else {
++        let rows = list.len().div_ceil(COLS);
++        egui::ScrollArea::vertical().max_height(ROWS_SHOWN * CELL).auto_shrink([false, true]).show_rows(ui, CELL, rows, |ui, range| {
++            for row in range {
++                ui.horizontal(|ui| {
++                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
++                    for e in list.iter().skip(row * COLS).take(COLS) {
++                        if cell(ui, &t, e, &mut budget) {
++                            picked = Some(e.text);
++                        }
++                    }
++                });
++            }
++        });
++    }
++
++    ui.data_mut(|d| {
++        d.insert_temp(key("query"), query);
++        d.insert_temp(key("group"), group);
++    });
++    if let Some(text) = picked
++        && app.run("insert.emoji", json!({"emoji": text})).is_ok()
++    {
++        remember(&ctx, text);
++        ui.close();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A strongly coloured (non-grey) pixel.
++    fn colourful(p: &[u8]) -> bool {
++        let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
++        p[3] > 100 && hi - lo > 60
++    }
++
++    fn has_colour_font() -> bool {
++        catalog().colour.is_some()
++    }
++
++    /// The data has the nine groups and well over a thousand emoji, with unique names per row.
++    #[test]
++    fn the_data_lists_every_group() {
++        let rows: Vec<(usize, &str, &str)> = DATA
++            .lines()
++            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
++            .filter_map(|l| {
++                let mut c = l.split('\t');
++                Some((c.next()?.trim().parse().ok()?, c.next()?, c.next()?))
++            })
++            .collect();
++        assert!(rows.len() > 1500, "{} emoji", rows.len());
++        for g in 0..GROUPS.len() {
++            assert!(rows.iter().any(|r| r.0 == g), "group {g} is empty");
++        }
++        assert!(rows.iter().any(|r| r.1 == "\u{1F600}" && r.2 == "grinning face"));
++        assert!(rows.iter().any(|r| r.1 == "\u{2764}\u{FE0F}" && r.2 == "red heart"), "the heart is there with U+FE0F");
++    }
++
++    /// Searching takes every word, in any case, anywhere in the name.
++    #[test]
++    fn search_matches_words_of_the_name() {
++        let e = |name: &'static str| Entry { group: 0, text: "x", name };
++        let all = [e("red heart"), e("heart suit"), e("grinning face"), e("beating heart")];
++        let found: Vec<&str> = search(&all, "HEART red").iter().map(|e| e.name).collect();
++        assert_eq!(found, ["red heart"]);
++        assert_eq!(search(&all, "heart").len(), 3);
++        assert_eq!(search(&all, "  ").len(), 4, "no words: everything");
++        assert!(search(&all, "dragon").is_empty());
++    }
++
++    /// The emoji are drawn in colour: a smiley and a heart (a symbol that is text by default) both
++    /// have strongly coloured pixels, and a face is not a grey picture. System-dependent: passes
++    /// where no colour emoji font is installed.
++    #[test]
++    fn emoji_are_drawn_in_colour() {
++        if !has_colour_font() {
++            eprintln!("skipped: no colour emoji font installed");
++            return;
++        }
++        let cat = catalog();
++        let face = cat.colour.clone().expect("checked");
++        for text in ["\u{1F600}", "\u{2764}\u{FE0F}", "\u{1F389}"] {
++            let image = render(&face, text).unwrap_or_else(|| panic!("{text:?} is drawn"));
++            let n = image.pixels.iter().filter(|p| colourful(&[p.r(), p.g(), p.b(), p.a()])).count();
++            assert!(n > 150, "{text:?}: only {n} coloured pixels");
++        }
++        assert!(cat.entries.iter().any(|e| e.text == "\u{2764}\u{FE0F}"), "the heart is in the list");
++        assert!(cat.entries.len() > 1200, "the list keeps what the font can draw: {}", cat.entries.len());
++    }
++
++    /// Opening Insert › Emoji and clicking an emoji types it at the caret, in colour (its own
++    /// font), and the emoji used last is remembered.
++    #[test]
++    fn clicking_an_emoji_inserts_it_and_remembers_it() {
++        use egui_kittest::kittest::Queryable;
++        if !has_colour_font() {
++            return;
++        }
++        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("ab")), Default::default());
++        app.run("caret.docEnd", json!({})).unwrap();
++        app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
++        let mut h = egui_kittest::Harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
++            |ui, app: &mut WordApp| {
++                let ctx = ui.ctx().clone();
++                app.logic(&ctx);
++                app.ui(ui);
++            },
++            app,
++        );
++        h.run_steps(5);
++        h.get_by_label("Insert Emoji").click();
++        h.run_steps(8);
++        // A tab changes the group and leaves the picker open (it once closed at any click inside).
++        h.get_by_label("Animals & Nature").click();
++        h.run_steps(4);
++        h.get_by_label("monkey face").click();
++        h.run_steps(4);
++        assert!(h.state().session.doc.shown_text(wordcraft_doc::StoryRef::Body).contains('\u{1F435}'), "an animal from the tab's group");
++        recent_cleared(&h.ctx);
++        h.get_by_label("Insert Emoji").click();
++        h.run_steps(8);
++        // The picker opens on the group it was left on; back to the first.
++        h.get_by_label("Smileys & Emotion").click();
++        h.run_steps(4);
++        h.get_by_label("grinning face").click();
++        h.run_steps(4);
++        let text = h.state().session.doc.shown_text(wordcraft_doc::StoryRef::Body);
++        assert!(text.contains('\u{1F600}'), "inserted: {text:?}");
++        assert_eq!(recent(&h.ctx), ["\u{1F600}".to_string()], "remembered");
++    }
++
++    /// Forget the emoji used last (what a test that picks twice starts over from).
++    fn recent_cleared(ctx: &egui::Context) {
++        ctx.data_mut(|d| d.insert_persisted(recent_id(), Vec::<String>::new()));
++    }
++}
+diff --git a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+index f4139eb..05e6887 100644
+--- a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
++++ b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+@@ -2375,3 +2375,14 @@ pane tile	AutoFit	พอดีอัตโนมัติ
+ 	{count} words	{count} คำ
+ 	Dictionaries for other languages	พจนานุกรมภาษาอื่น
+ 	Underline Color	สีเส้นใต้
++	Emoji	อิโมจิ
++	Insert Emoji	แทรกอิโมจิ
++	Search emoji	ค้นหาอิโมจิ (ชื่อภาษาอังกฤษ)
++	No emoji found	ไม่พบอิโมจิ
++	Smileys & Emotion	หน้ายิ้มและอารมณ์
++	People & Body	ผู้คนและร่างกาย
++	Animals & Nature	สัตว์และธรรมชาติ
++	Food & Drink	อาหารและเครื่องดื่ม
++	Travel & Places	การเดินทางและสถานที่
++	Activities	กิจกรรม
++	Flags	ธง
+diff --git a/sources/khiankrub/crates/ui-egui/src/icons.rs b/sources/khiankrub/crates/ui-egui/src/icons.rs
+index 4138dfd..2e4eac4 100644
+--- a/sources/khiankrub/crates/ui-egui/src/icons.rs
++++ b/sources/khiankrub/crates/ui-egui/src/icons.rs
+@@ -9,6 +9,9 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, _accent: Color32) {
+ }
+ 
+ fn paint_ink(p: &Painter, r: Rect, name: &str, c: Color32) {
++    if crate::custom_icons::paint(p, r, name, c) {
++        return;
++    }
+     if clipboard_pilot::paint(p, r, name, c) {
+         return;
+     }
+diff --git a/sources/khiankrub/crates/ui-egui/src/lib.rs b/sources/khiankrub/crates/ui-egui/src/lib.rs
+index 312a31f..5c2e018 100644
+--- a/sources/khiankrub/crates/ui-egui/src/lib.rs
++++ b/sources/khiankrub/crates/ui-egui/src/lib.rs
+@@ -34,6 +34,7 @@ pub mod content_controls;
+ pub mod control;
+ pub mod credits;
+ pub mod crop;
++pub mod custom_icons;
+ pub mod desktop_theme;
+ pub mod dialogs;
+ pub mod dialogs_bullet;
+@@ -51,6 +52,7 @@ pub mod dialogs_review;
+ pub mod dialogs_ribbon;
+ pub mod dialogs_smart_art;
+ pub mod dialogs_style;
++pub mod emoji_picker;
+ pub mod dialogs_table_style;
+ pub mod dialogs_templates;
+ pub mod drag_readout;
+diff --git a/sources/khiankrub/crates/ui-egui/src/ribbon.rs b/sources/khiankrub/crates/ui-egui/src/ribbon.rs
+index 1a22e7f..78d039c 100644
+--- a/sources/khiankrub/crates/ui-egui/src/ribbon.rs
++++ b/sources/khiankrub/crates/ui-egui/src/ribbon.rs
+@@ -459,6 +459,8 @@ pub(crate) fn line_keys(tab: &str) -> &'static [&'static str] {
+             "insert.dateTime",
+             "insert.equation",
+             "insert.symbol",
++            // Insert Emoji sits on the bar from the start, after Symbol.
++            "insert.emoji",
+         ],
+         "Draw" => {
+             &["draw.select", "draw.lasso", "draw.pen", "draw.pencil", "draw.highlighter", "draw.eraser", "addPen", "draw.inkToShape", "insert.canvas"]
+@@ -2353,6 +2355,18 @@ fn insert(app: &mut WordApp, ui: &mut Ui) {
+             ui.separator();
+             mi(ui, app, "More Symbols…", "ui.dialog", json!({"name": "symbol"}));
+         });
++        // Insert Emoji, a picker of colour emoji (`crate::emoji_picker`).
++        crate::widgets::menu_button_with(
++            ui,
++            app,
++            "emoji",
++            Some("Emoji"),
++            "Insert Emoji",
++            true,
++            "insert.emoji",
++            egui::PopupCloseBehavior::CloseOnClickOutside,
++            |ui, app| crate::emoji_picker::menu(ui, app),
++        );
+     });
+ }
+ 
+diff --git a/sources/khiankrub/crates/ui-egui/src/widgets.rs b/sources/khiankrub/crates/ui-egui/src/widgets.rs
+index e92d927..1de5dd0 100644
+--- a/sources/khiankrub/crates/ui-egui/src/widgets.rs
++++ b/sources/khiankrub/crates/ui-egui/src/widgets.rs
+@@ -860,6 +860,23 @@ pub fn menu_button(
+     big_btn: bool,
+     id: &str,
+     menu: impl FnOnce(&mut Ui, &mut WordApp),
++) {
++    menu_button_with(ui, app, icon, label, tip, big_btn, id, egui::PopupCloseBehavior::CloseOnClick, menu);
++}
++
++/// [`menu_button`] with how its menu closes: the usual `CloseOnClick` shuts the menu at any
++/// click inside it; `CloseOnClickOutside` keeps a menu with tabs and a search box open while they
++/// are used, the menu closing itself (`ui.close()`) when something is chosen (Insert › Emoji).
++pub fn menu_button_with(
++    ui: &mut Ui,
++    app: &mut WordApp,
++    icon: &str,
++    label: Option<&str>,
++    tip: &str,
++    big_btn: bool,
++    id: &str,
++    close: egui::PopupCloseBehavior,
++    menu: impl FnOnce(&mut Ui, &mut WordApp),
+ ) {
+     if !kept_est(ui, id, icon, SMALL_W + 16.0, tip) {
+         return;
+@@ -871,7 +888,7 @@ pub fn menu_button(
+     if big_btn && compact(ui) {
+         let resp = labeled_button(ui, app, icon, &one_line(label.unwrap_or(tip)), id, None, false, true, 0.0);
+         if menu_enabled(app, id) {
+-            egui::Popup::menu(&resp).show(|ui| {
++            egui::Popup::menu(&resp).close_behavior(close).show(|ui| {
+                 ui.set_min_width(200.0);
+                 menu(ui, app);
+             });
+@@ -918,7 +935,7 @@ pub fn menu_button(
+     if !on {
+         return;
+     }
+-    egui::Popup::menu(&resp).show(|ui| {
++    egui::Popup::menu(&resp).close_behavior(close).show(|ui| {
+         ui.set_min_width(200.0);
+         menu(ui, app);
+     });
+-- 
+2.55.0.windows.3
+

@@ -1,0 +1,65 @@
+From 98a57b79ed61f27ade12b69d662343cdd07a9c44 Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:47:08 +0700
+Subject: [PATCH 04/10] Clicking text or an object no longer scrolls the view
+
+A click runs caret.set, which asked the canvas to follow the caret with a 60 px margin,
+so a click near the window edge scrolled. After a click only a caret that is really off
+screen scrolls into view; selecting an object by click no longer follows its anchor.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ sources/khiankrub/crates/ui-egui/src/canvas.rs  | 7 ++++++-
+ sources/khiankrub/crates/ui-egui/src/objects.rs | 4 ++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/sources/khiankrub/crates/ui-egui/src/canvas.rs b/sources/khiankrub/crates/ui-egui/src/canvas.rs
+index a7a8e70..ca56345 100644
+--- a/sources/khiankrub/crates/ui-egui/src/canvas.rs
++++ b/sources/khiankrub/crates/ui-egui/src/canvas.rs
+@@ -1200,7 +1200,9 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
+             pos2(pr.min.x + c.x * geo.scale, pr.min.y + c.top * geo.scale),
+             vec2((c.width * geo.scale).max(2.0), c.height * geo.scale),
+         );
+-        scroll_target = Some(r.expand2(vec2(40.0, 60.0)));
++        // After a click: only if the caret is really off screen, with no margin.
++        let clicked = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("krub_click_caret"))).unwrap_or(false);
++        scroll_target = Some(if clicked { r } else { r.expand2(vec2(40.0, 60.0)) });
+     }
+     app.canvas.scroll_to_caret = false;
+     let mut origin = area.min;
+@@ -2776,6 +2778,9 @@ fn mouse(app: &mut WordApp, ui: &Ui, resp: &egui::Response, rects: &[Rect], layo
+             let (start, end) = app.session.sel.ordered();
+             app.canvas.unit_drag = Some(UnitDrag { unit, clicks, start, end, last: pos });
+         }
++        // The click landed on a spot that is on screen: following the caret must not add its
++        // margin, which would jump the view when the spot is near the edge.
++        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("krub_click_caret"), true));
+         app.session.page_hint = page;
+         app.canvas.dragging = true;
+         // Format painter applies on mouse up.
+diff --git a/sources/khiankrub/crates/ui-egui/src/objects.rs b/sources/khiankrub/crates/ui-egui/src/objects.rs
+index a293388..3e1aa8c 100644
+--- a/sources/khiankrub/crates/ui-egui/src/objects.rs
++++ b/sources/khiankrub/crates/ui-egui/src/objects.rs
+@@ -220,6 +220,7 @@ pub fn pointer(app: &mut WordApp, ui: &Ui, resp: &egui::Response, pages: &[Rect]
+             let pos = d.object.pos();
+             let end = Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
+             let _ = app.run("select.range", json!({"anchor": pos, "focus": end}));
++            app.canvas.scroll_to_caret = false;
+             // The text click path has been tracking the pointer until it became a drag.
+             app.canvas.cancel_text_drag();
+             d.pending_behind = false;
+@@ -347,6 +348,9 @@ pub fn pointer(app: &mut WordApp, ui: &Ui, resp: &egui::Response, pages: &[Rect]
+         let pos = object.pos();
+         let end = Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
+         let _ = app.run("select.range", json!({"anchor": pos, "focus": end}));
++        // The object is under the pointer, so it is on screen: don't follow the selection's end,
++        // which is at the object's anchor in the text, maybe far away.
++        app.canvas.scroll_to_caret = false;
+         let (min, picture) = match selected(app) {
+             Some((_, o)) => (wordcraft_engine::cmd::objects::min_size(o), matches!(o, InlineObject::Image { .. })),
+             None => return true,
+-- 
+2.55.0.windows.3
+

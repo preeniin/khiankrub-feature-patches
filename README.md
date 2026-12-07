@@ -1,5 +1,13 @@
 # Six KhianKrub changes (three as patch files) / การแก้ 6 เรื่องของเขียนครับ (แพตช์พร้อมใช้ 3 เรื่อง)
 
+> **Newer set for KrubOffice 0.11.0: see [`for-0.11.0/`](for-0.11.0/README.md)** (ten patches, all as files).
+> The three patches below are already in `kruboffice-desktop` `main` (taken in 0.6.1), so use the folder above for
+> new work. Items 4, 5 and 6 below are described but have no file here: item 4 is `0004` and item 5 is `0010` in
+> that folder (rebuilt on 0.11.0); of item 6 only the Pages-per-sheet choice was re-cut, as `0009`.
+> **ชุดใหม่สำหรับ KrubOffice 0.11.0 อยู่ใน [`for-0.11.0/`](for-0.11.0/README.md)** (10 แพตช์ เป็นไฟล์ครบ)
+> สามไฟล์ด้านล่างอยู่ใน `main` ของ `kruboffice-desktop` แล้ว (ผู้ดูแลรับตั้งแต่ 0.6.1) ข้อ 4, 5, 6 ด้านล่างไม่มีไฟล์ในนี้:
+> ข้อ 4 คือ `0004` ข้อ 5 คือ `0010` ในโฟลเดอร์ใหม่ (ทำใหม่บน 0.11.0) ส่วนข้อ 6 ตัดมาเฉพาะ Pages per sheet เป็น `0009`
+
 Patches against `kruboffice-desktop` `main` (KrubOffice 0.5.0, KhianKrub 0.17.0, commit `357885b`).
 Each patch is one commit and applies on its own, except `0006`, which needs `0002` first. This repo holds `0001`–`0003`; `0004`–`0006` are described below and exist as patch files with the author. They touch
 `sources/khiankrub` only (mostly `crates/ui-egui`). Code is under the project's own licence

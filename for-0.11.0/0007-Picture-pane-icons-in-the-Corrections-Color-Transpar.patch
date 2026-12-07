@@ -1,0 +1,513 @@
+From ea9414e3358ab16d239b476067d47fb574b5ec96 Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:47:09 +0700
+Subject: [PATCH 07/10] Picture pane: icons in the Corrections, Color,
+ Transparency and Group menus
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Each choice now shows what it does as well as saying it, like the Wrap Text,
+Rotate, Styles and Border menus. The icons are original artwork drawn in code
+on the 24-unit grid (a sun, a half-filled circle, drops filled to the
+saturation, swatches, a checkerboard under a veil), no image assets: new
+`picture_icons.rs` with tests (other names pass through, a broken rectangle
+draws nothing), reached from `custom_icons.rs` for names that start with `pt_`.
+The menus use the existing `mi_picture` helper.
+
+Needs the Insert › Emoji patch, which creates `custom_icons.rs`.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../crates/ui-egui/src/custom_icons.rs        |   4 +
+ sources/khiankrub/crates/ui-egui/src/lib.rs   |   1 +
+ .../crates/ui-egui/src/object_pane.rs         |  39 +-
+ .../crates/ui-egui/src/picture_icons.rs       | 380 ++++++++++++++++++
+ 4 files changed, 409 insertions(+), 15 deletions(-)
+ create mode 100644 sources/khiankrub/crates/ui-egui/src/picture_icons.rs
+
+diff --git a/sources/khiankrub/crates/ui-egui/src/custom_icons.rs b/sources/khiankrub/crates/ui-egui/src/custom_icons.rs
+index 38425a1..69eeb5a 100644
+--- a/sources/khiankrub/crates/ui-egui/src/custom_icons.rs
++++ b/sources/khiankrub/crates/ui-egui/src/custom_icons.rs
+@@ -5,6 +5,10 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke, vec2};
+ 
+ /// Draws the icon `name` into `r` in `ink`; false when `name` is not one of these.
+ pub fn paint(p: &Painter, r: Rect, name: &str, ink: Color32) -> bool {
++    // The Picture pane's menus (`pt_*`, picture_icons.rs).
++    if name.starts_with("pt_") {
++        return crate::picture_icons::paint(p, r, name, ink);
++    }
+     let size = r.width().min(r.height());
+     if !size.is_finite() || size <= 0.5 || !r.center().is_finite() {
+         return matches!(name, "emoji" | "spacingGuides");
+diff --git a/sources/khiankrub/crates/ui-egui/src/lib.rs b/sources/khiankrub/crates/ui-egui/src/lib.rs
+index 4645132..dc1ad4b 100644
+--- a/sources/khiankrub/crates/ui-egui/src/lib.rs
++++ b/sources/khiankrub/crates/ui-egui/src/lib.rs
+@@ -80,6 +80,7 @@ pub mod number_text;
+ pub mod numfield;
+ pub mod object_pane;
+ pub mod objects;
++pub mod picture_icons;
+ pub mod options;
+ pub mod panes;
+ pub mod paste_picture;
+diff --git a/sources/khiankrub/crates/ui-egui/src/object_pane.rs b/sources/khiankrub/crates/ui-egui/src/object_pane.rs
+index f14330d..b78cd43 100644
+--- a/sources/khiankrub/crates/ui-egui/src/object_pane.rs
++++ b/sources/khiankrub/crates/ui-egui/src/object_pane.rs
+@@ -568,8 +568,8 @@ fn arrange(app: &mut WordApp, ui: &mut Ui) {
+         wide_menu(ui, app, "rotate", "Rotate", "arrange.rotate", w, rotate_items);
+         wide(ui, app, "align", "Align", "arrange.align", w);
+         wide_menu(ui, app, "group", "Group", "arrange.group", w, |ui, app| {
+-            mi(ui, app, "Group", "arrange.group", json!({}));
+-            mi(ui, app, "Ungroup", "arrange.ungroup", json!({}));
++            mi_picture(ui, app, "Group", "pt_group", "arrange.group", json!({}));
++            mi_picture(ui, app, "Ungroup", "pt_ungroup", "arrange.ungroup", json!({}));
+         });
+         lock_button(app, ui, w);
+     });
+@@ -637,31 +637,40 @@ fn picture_adjust(app: &mut WordApp, ui: &mut Ui) {
+     let w = col_w(ui, 3);
+     grid(ui, |ui| {
+         tile_menu(ui, app, "picCorrections", "Corrections", "picture.corrections", w, |ui, app| {
+-            for (l, b, c) in
+-                [("Brighter +20%", 20.0, 0.0), ("Darker −20%", -20.0, 0.0), ("More Contrast +20%", 0.0, 20.0), ("Less Contrast −20%", 0.0, -20.0)]
+-            {
+-                mi(ui, app, l, "picture.corrections", json!({"brightness": b, "contrast": c}));
++            // Each choice shows what it does, pictures from `picture_icons`.
++            for (l, pic, b, c) in [
++                ("Brighter +20%", "pt_bright_up", 20.0, 0.0),
++                ("Darker −20%", "pt_bright_down", -20.0, 0.0),
++                ("More Contrast +20%", "pt_contrast_up", 0.0, 20.0),
++                ("Less Contrast −20%", "pt_contrast_down", 0.0, -20.0),
++            ] {
++                mi_picture(ui, app, l, pic, "picture.corrections", json!({"brightness": b, "contrast": c}));
+             }
+             ui.separator();
+-            mi(ui, app, "Sharpen", "picture.corrections", json!({"sharpen": 40.0}));
+-            mi(ui, app, "Soften", "picture.corrections", json!({"sharpen": -40.0}));
++            mi_picture(ui, app, "Sharpen", "pt_sharpen", "picture.corrections", json!({"sharpen": 40.0}));
++            mi_picture(ui, app, "Soften", "pt_soften", "picture.corrections", json!({"sharpen": -40.0}));
+         });
+         tile_menu(ui, app, "picColor", "Color", "picture.color", w, |ui, app| {
+-            for (l, v) in [("Full Saturation 100%", 100.0), ("Muted 50%", 50.0), ("Gray 0%", 0.0), ("Vivid 200%", 200.0)] {
+-                mi(ui, app, l, "picture.color", json!({"mode": "saturation", "saturation": v}));
++            for (l, pic, v) in [
++                ("Full Saturation 100%", "pt_sat_100", 100.0),
++                ("Muted 50%", "pt_sat_50", 50.0),
++                ("Gray 0%", "pt_sat_0", 0.0),
++                ("Vivid 200%", "pt_sat_200", 200.0),
++            ] {
++                mi_picture(ui, app, l, pic, "picture.color", json!({"mode": "saturation", "saturation": v}));
+             }
+             ui.separator();
+-            mi(ui, app, "Grayscale", "picture.color", json!({"mode": "grayscale"}));
+-            mi(ui, app, "Sepia", "picture.color", json!({"mode": "sepia"}));
+-            mi(ui, app, "Washout", "picture.color", json!({"mode": "washout"}));
++            mi_picture(ui, app, "Grayscale", "pt_grayscale", "picture.color", json!({"mode": "grayscale"}));
++            mi_picture(ui, app, "Sepia", "pt_sepia", "picture.color", json!({"mode": "sepia"}));
++            mi_picture(ui, app, "Washout", "pt_washout", "picture.color", json!({"mode": "washout"}));
+         });
+         tile_menu(ui, app, "icons", "Icon Color", "picture.iconColor", w, |ui, app| {
+             let theme = app.session.doc.settings.theme_colors.clone();
+             crate::colors::menu(ui, app, &theme, Target::cmd("picture.iconColor"));
+         });
+         tile_menu(ui, app, "picTransparency", "Transparency", "picture.transparency", w, |ui, app| {
+-            for v in [0.0, 15.0, 30.0, 50.0, 65.0, 80.0, 95.0] {
+-                mi(ui, app, &format!("{v:.0}%"), "picture.transparency", json!({"percent": v}));
++            for v in crate::picture_icons::TRANSPARENCY_STEPS {
++                mi_picture(ui, app, &format!("{v:.0}%"), &crate::picture_icons::transparency_name(v), "picture.transparency", json!({"percent": v}));
+             }
+             ui.separator();
+             // An exact value, dragged with a live preview: absolute from the original pixels, one
+diff --git a/sources/khiankrub/crates/ui-egui/src/picture_icons.rs b/sources/khiankrub/crates/ui-egui/src/picture_icons.rs
+new file mode 100644
+index 0000000..ac47bc0
+--- /dev/null
++++ b/sources/khiankrub/crates/ui-egui/src/picture_icons.rs
+@@ -0,0 +1,380 @@
++//! Pictures for the Picture pane's menus:
++//! Corrections, Color, Transparency and Group, so each choice shows what it does as well as
++//! saying it, as the Wrap Text, Rotate, Styles and Border menus do (`krub_icons::picture_menus`).
++//!
++//! Original artwork drawn in code on a 24-unit grid (a sun, a half-filled circle, drops filled to
++//! the saturation, swatches, a checkerboard under a veil): nothing is copied from any other
++//! product. Names start with `pt_`; [`crate::custom_icons::paint`] hands them here.
++
++use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, vec2};
++
++use crate::theme::Tokens;
++
++/// The transparency steps the Picture pane offers, in its menu's order.
++pub const TRANSPARENCY_STEPS: [f32; 7] = [0.0, 15.0, 30.0, 50.0, 65.0, 80.0, 95.0];
++
++/// The fixed names (the transparency ones are [`transparency_name`]).
++pub const NAMES: [&str; 15] = [
++    // Corrections
++    "pt_bright_up",
++    "pt_bright_down",
++    "pt_contrast_up",
++    "pt_contrast_down",
++    "pt_sharpen",
++    "pt_soften",
++    // Color
++    "pt_sat_100",
++    "pt_sat_50",
++    "pt_sat_0",
++    "pt_sat_200",
++    "pt_grayscale",
++    "pt_sepia",
++    "pt_washout",
++    // Group
++    "pt_group",
++    "pt_ungroup",
++];
++
++/// The picture for a transparency of `percent` (0 to 100).
++pub fn transparency_name(percent: f32) -> String {
++    format!("pt_trans_{}", percent.clamp(0.0, 100.0).round() as i32)
++}
++
++type Pt = (f32, f32);
++
++/// Draw picture `name` into `r` in `ink`; false when `name` is not one of these.
++pub fn paint(p: &Painter, r: Rect, name: &str, ink: Color32) -> bool {
++    if !name.starts_with("pt_") {
++        return false;
++    }
++    let known = NAMES.contains(&name) || name.strip_prefix("pt_trans_").is_some_and(|n| n.parse::<u8>().is_ok_and(|v| v <= 100));
++    if !known {
++        return false;
++    }
++    let size = r.width().min(r.height());
++    if !size.is_finite() || size <= 0.5 || !r.center().is_finite() {
++        return true;
++    }
++    let t = Tokens::get(p.ctx());
++    let s = size / 24.0;
++    let pen = Pen { p, o: r.center() - vec2(size, size) * 0.5, s, ink, accent: t.accent, bg: t.menu, off: ink == t.text_disabled };
++    match name {
++        "pt_bright_up" => brightness(&pen, true),
++        "pt_bright_down" => brightness(&pen, false),
++        "pt_contrast_up" => contrast(&pen, true),
++        "pt_contrast_down" => contrast(&pen, false),
++        "pt_sharpen" => sharpen(&pen),
++        "pt_soften" => soften(&pen),
++        "pt_sat_100" => drop(&pen, 1.0, false),
++        "pt_sat_50" => drop(&pen, 0.5, false),
++        "pt_sat_0" => drop(&pen, 0.0, false),
++        "pt_sat_200" => drop(&pen, 1.0, true),
++        "pt_grayscale" => swatch(&pen, &[250, 205, 160, 110, 60].map(Color32::from_gray)),
++        "pt_sepia" => {
++            swatch(&pen, &[(238, 216, 178), (206, 172, 122), (170, 130, 86), (126, 90, 54), (84, 58, 34)].map(|(r, g, b)| Color32::from_rgb(r, g, b)))
++        }
++        "pt_washout" => swatch(
++            &pen,
++            &[(244, 247, 252), (236, 242, 250), (228, 236, 247), (220, 230, 244), (212, 224, 241)].map(|(r, g, b)| Color32::from_rgb(r, g, b)),
++        ),
++        "pt_group" => group(&pen, true),
++        "pt_ungroup" => group(&pen, false),
++        other => match other.strip_prefix("pt_trans_").and_then(|n| n.parse::<u8>().ok()) {
++            Some(v) => transparency(&pen, f32::from(v)),
++            None => return false,
++        },
++    }
++    true
++}
++
++/// A pen on the 24-unit grid.
++struct Pen<'a> {
++    p: &'a Painter,
++    o: Pos2,
++    s: f32,
++    /// The outline colour (the menu's icon colour).
++    ink: Color32,
++    /// The theme's accent, for what an effect adds.
++    accent: Color32,
++    /// The menu's own colour, behind a badge.
++    bg: Color32,
++    /// The item is disabled: everything goes pale.
++    off: bool,
++}
++
++impl Pen<'_> {
++    fn at(&self, (x, y): Pt) -> Pos2 {
++        self.o + vec2(x, y) * self.s
++    }
++    fn w(&self, units: f32) -> f32 {
++        (units * self.s).max(0.8)
++    }
++    /// `c`, paler when the item is disabled.
++    fn tone(&self, c: Color32) -> Color32 {
++        if self.off { c.gamma_multiply(0.4) } else { c }
++    }
++    fn accent(&self, k: f32) -> Color32 {
++        self.tone(self.accent.gamma_multiply(k))
++    }
++    fn ink(&self, k: f32) -> Color32 {
++        self.ink.gamma_multiply(k)
++    }
++    fn line(&self, a: Pt, b: Pt, width: f32, c: Color32) {
++        self.p.line_segment([self.at(a), self.at(b)], Stroke::new(self.w(width), c));
++    }
++    fn ring(&self, c: Pt, r: f32, width: f32, col: Color32) {
++        self.p.circle_stroke(self.at(c), r * self.s, Stroke::new(self.w(width), col));
++    }
++    fn disc(&self, c: Pt, r: f32, col: Color32) {
++        self.p.circle_filled(self.at(c), r * self.s, col);
++    }
++    fn rect_at(&self, a: Pt, b: Pt) -> Rect {
++        Rect::from_two_pos(self.at(a), self.at(b))
++    }
++    fn fill_rect(&self, a: Pt, b: Pt, rx: f32, col: Color32) {
++        self.p.rect_filled(self.rect_at(a, b), CornerRadius::same((rx * self.s).round().clamp(0.0, 255.0) as u8), col);
++    }
++    fn frame(&self, a: Pt, b: Pt, rx: f32, width: f32, col: Color32) {
++        self.p.rect_stroke(
++            self.rect_at(a, b),
++            CornerRadius::same((rx * self.s).round().clamp(0.0, 255.0) as u8),
++            Stroke::new(self.w(width), col),
++            StrokeKind::Inside,
++        );
++    }
++    /// A filled convex outline.
++    fn fill_poly(&self, pts: &[Pt], col: Color32) {
++        if pts.len() >= 3 {
++            self.p.add(Shape::convex_polygon(pts.iter().map(|&q| self.at(q)).collect(), col, Stroke::NONE));
++        }
++    }
++    fn outline(&self, pts: &[Pt], width: f32, col: Color32) {
++        self.p.add(Shape::closed_line(pts.iter().map(|&q| self.at(q)).collect(), Stroke::new(self.w(width), col)));
++    }
++    /// A small round badge in the bottom-right corner: a plus or a minus.
++    fn badge(&self, plus: bool) {
++        let c = (18.2, 18.2);
++        self.disc(c, 5.4, self.bg);
++        self.disc(c, 4.4, if plus { self.accent(1.0) } else { self.tone(self.ink(0.75)) });
++        let white = Color32::WHITE;
++        self.line((15.9, c.1), (20.5, c.1), 1.5, white);
++        if plus {
++            self.line((c.0, 15.9), (c.0, 20.5), 1.5, white);
++        }
++    }
++}
++
++/// Points along a circle arc from `a0` to `a1` degrees (y down, so increasing is clockwise).
++fn arc(c: Pt, r: f32, a0: f32, a1: f32) -> Vec<Pt> {
++    let n = (((a1 - a0).abs() / 12.0).ceil() as usize).max(2);
++    (0..=n)
++        .map(|i| {
++            let a = (a0 + (a1 - a0) * i as f32 / n as f32).to_radians();
++            (c.0 + r * a.cos(), c.1 + r * a.sin())
++        })
++        .collect()
++}
++
++/// The part of a convex outline at or below `y` (the larger y).
++fn clip_below(pts: &[Pt], y: f32) -> Vec<Pt> {
++    let mut out = Vec::new();
++    for (i, &a) in pts.iter().enumerate() {
++        let b = pts.get((i + 1) % pts.len()).copied().unwrap_or(a);
++        let (in_a, in_b) = (a.1 >= y, b.1 >= y);
++        if in_a {
++            out.push(a);
++        }
++        if in_a != in_b && (b.1 - a.1).abs() > f32::EPSILON {
++            let k = (y - a.1) / (b.1 - a.1);
++            out.push((a.0 + (b.0 - a.0) * k, y));
++        }
++    }
++    out
++}
++
++/// Brighter or Darker: a sun with its rays, a plus or a minus beside it.
++fn brightness(pen: &Pen, up: bool) {
++    let c = (10.6, 10.6);
++    let ray = if up { pen.ink(1.0) } else { pen.ink(0.5) };
++    pen.disc(c, 3.7, if up { pen.accent(0.35) } else { Color32::TRANSPARENT });
++    pen.ring(c, 3.7, 1.6, ray);
++    for i in 0..8 {
++        let a = (i as f32 * 45.0).to_radians();
++        let (dx, dy) = (a.cos(), a.sin());
++        let (from, to) = (6.0, if up { 9.0 } else { 7.6 });
++        pen.line((c.0 + dx * from, c.1 + dy * from), (c.0 + dx * to, c.1 + dy * to), 1.5, ray);
++    }
++    pen.badge(up);
++}
++
++/// More or Less Contrast: a circle, half dark and half light (strongly, or only slightly).
++fn contrast(pen: &Pen, up: bool) {
++    let c = (10.6, 10.6);
++    let r = 7.4;
++    let (dark, light) = if up { (pen.ink(1.0), Color32::TRANSPARENT) } else { (pen.ink(0.55), pen.ink(0.16)) };
++    pen.disc(c, r, light);
++    pen.fill_poly(&arc(c, r, 90.0, 270.0), dark);
++    pen.ring(c, r, 1.6, pen.ink(1.0));
++    pen.badge(up);
++}
++
++/// Sharpen: a shape with crisp edges.
++fn sharpen(pen: &Pen) {
++    let tri = [(12.0, 3.2), (21.0, 20.0), (3.0, 20.0)];
++    pen.fill_poly(&tri, pen.accent(0.3));
++    pen.outline(&tri, 1.9, pen.ink(1.0));
++    for (a, b) in [((12.0, 3.2), (12.0, 0.8)), ((21.0, 20.0), (23.0, 21.4)), ((3.0, 20.0), (1.0, 21.4))] {
++        pen.line(a, b, 1.5, pen.ink(0.7));
++    }
++}
++
++/// Soften: the same kind of shape, blurred into rings that fade out.
++fn soften(pen: &Pen) {
++    let c = (12.0, 12.0);
++    for (r, k) in [(10.6, 0.10), (8.4, 0.20), (6.2, 0.38), (4.0, 0.7)] {
++        pen.disc(c, r, pen.accent(k));
++    }
++}
++
++/// A drop filled to `level` (0 to 1) with the saturation; `vivid` adds sparks for Vivid.
++fn drop(pen: &Pen, level: f32, vivid: bool) {
++    let mut shape = vec![(12.0, 2.6)];
++    shape.extend(arc((12.0, 14.6), 6.6, -33.4, 213.4));
++    if level > 0.0 {
++        let y = 21.2 - level.clamp(0.0, 1.0) * 18.6;
++        pen.fill_poly(&clip_below(&shape, y), pen.accent(if vivid { 1.0 } else { 0.8 }));
++    }
++    pen.outline(&shape, 1.7, if level > 0.0 { pen.ink(1.0) } else { pen.ink(0.55) });
++    if vivid {
++        for (a, b) in [((18.4, 3.4), (20.6, 1.4)), ((19.6, 7.2), (22.6, 6.6)), ((16.6, 0.8), (16.6, 3.2))] {
++            pen.line(a, b, 1.5, pen.ink(1.0));
++        }
++    }
++}
++
++/// A row of bars from one end of a recolouring to the other (Grayscale, Sepia, Washout).
++fn swatch(pen: &Pen, bars: &[Color32]) {
++    let (x0, x1, y0, y1) = (3.0, 21.0, 5.0, 19.0);
++    let w = (x1 - x0) / bars.len().max(1) as f32;
++    for (i, &col) in bars.iter().enumerate() {
++        let a = x0 + w * i as f32;
++        pen.fill_rect((a, y0), (a + w + 0.05, y1), 0.0, pen.tone(col));
++    }
++    pen.frame((x0, y0), (x1, y1), 1.5, 1.6, pen.ink(1.0));
++}
++
++/// A checkerboard under a veil as opaque as the picture still is at `percent` transparency.
++fn transparency(pen: &Pen, percent: f32) {
++    let (x0, y0, x1, y1) = (3.5, 3.5, 20.5, 20.5);
++    let cell = (x1 - x0) / 4.0;
++    for row in 0..4 {
++        for col in 0..4 {
++            let shade = if (row + col) % 2 == 0 { 236 } else { 186 };
++            let (a, b) = (x0 + cell * col as f32, y0 + cell * row as f32);
++            pen.fill_rect((a, b), (a + cell + 0.05, b + cell + 0.05), 0.0, pen.tone(Color32::from_gray(shade)));
++        }
++    }
++    let opaque = (1.0 - percent.clamp(0.0, 100.0) / 100.0) * 0.93;
++    let veil = Color32::from_rgba_unmultiplied(pen.accent.r(), pen.accent.g(), pen.accent.b(), (opaque * 255.0).round() as u8);
++    pen.fill_rect((x0, y0), (x1, y1), 0.0, pen.tone(veil));
++    pen.frame((x0, y0), (x1, y1), 1.5, 1.6, pen.ink(1.0));
++}
++
++/// Group: two objects inside one dashed frame; Ungroup: the same two, apart.
++fn group(pen: &Pen, joined: bool) {
++    let (a, b) =
++        if joined { (((4.6, 6.6), (13.2, 14.2)), ((10.8, 10.6), (19.4, 17.4))) } else { (((2.6, 3.2), (11.0, 10.6)), ((13.0, 13.4), (21.4, 20.8))) };
++    for ((p0, p1), k) in [(a, 0.25), (b, 0.5)] {
++        pen.fill_rect(p0, p1, 1.0, pen.accent(k));
++        pen.frame(p0, p1, 1.0, 1.6, pen.ink(1.0));
++    }
++    if joined {
++        let (l, t, r, bt): (f32, f32, f32, f32) = (2.4, 4.4, 21.6, 19.6);
++        for (from, to) in [((l, t), (r, t)), ((r, t), (r, bt)), ((r, bt), (l, bt)), ((l, bt), (l, t))] {
++            let len = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
++            let steps = (len / 3.4).floor().max(1.0) as usize;
++            for i in 0..steps {
++                let (k0, k1) = (i as f32 / steps as f32, (i as f32 + 0.6) / steps as f32);
++                let at = |k: f32| (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k);
++                pen.line(at(k0), at(k1), 1.3, pen.ink(0.6));
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// How many visible shapes `draw` puts on a painter in one headless frame.
++    fn drawn(draw: impl FnOnce(&Painter)) -> usize {
++        let ctx = egui::Context::default();
++        let mut draw = Some(draw);
++        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
++            if let Some(f) = draw.take() {
++                f(ui.painter());
++            }
++        });
++        let n = out.shapes.iter().filter(|c| c.shape.visual_bounding_rect().is_positive()).count();
++        out.drop_without_applying_deltas();
++        n
++    }
++
++    fn every_name() -> Vec<String> {
++        NAMES.iter().map(|n| (*n).to_string()).chain(TRANSPARENCY_STEPS.iter().map(|v| transparency_name(*v))).collect()
++    }
++
++    /// Every picture draws at every menu size, enabled and disabled, and puts something on screen.
++    #[test]
++    fn every_picture_draws_at_every_size() {
++        let nothing = drawn(|_| {});
++        for name in every_name() {
++            for size in [8.0, 14.0, 18.0, 24.0, 48.0] {
++                for off in [false, true] {
++                    let shapes = drawn(|p| {
++                        let t = Tokens::get(p.ctx());
++                        let r = Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(size, size));
++                        assert!(paint(p, r, &name, if off { t.text_disabled } else { t.icon }), "{name} is drawn");
++                    });
++                    assert!(shapes > nothing, "{name} at {size} (disabled: {off}) puts shapes on the screen");
++                }
++            }
++        }
++    }
++
++    /// Other names go on to the next icon set; a broken rectangle draws nothing and
++    /// doesn't panic.
++    #[test]
++    fn other_names_pass_and_bad_rects_are_safe() {
++        drawn(|p| {
++            let ok = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(20.0, 20.0));
++            for other in ["paste", "pm_wrap_inline", "pt_", "pt_nothing", "pt_trans_", "pt_trans_x", "pt_trans_101", "pt_trans_-5"] {
++                assert!(!paint(p, ok, other, Color32::BLACK), "{other} is not one of these");
++            }
++            for bad in [
++                Rect::from_min_size(egui::pos2(f32::NAN, 0.0), vec2(20.0, 20.0)),
++                Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(0.0, 20.0)),
++                Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(f32::INFINITY, 20.0)),
++            ] {
++                assert!(paint(p, bad, "pt_group", Color32::BLACK), "a bad rectangle is accepted and skipped");
++            }
++        });
++    }
++
++    /// The names the pane asks for for each transparency step are ones this module draws, and the
++    /// drop is clipped to the level asked for.
++    #[test]
++    fn transparency_names_and_drop_levels() {
++        for v in TRANSPARENCY_STEPS {
++            assert_eq!(transparency_name(v), format!("pt_trans_{v:.0}"));
++        }
++        assert_eq!(transparency_name(250.0), "pt_trans_100");
++        assert_eq!(transparency_name(-3.0), "pt_trans_0");
++        let mut shape = vec![(12.0, 2.6)];
++        shape.extend(arc((12.0, 14.6), 6.6, -33.4, 213.4));
++        let half = clip_below(&shape, 11.9);
++        assert!(half.len() >= 3 && half.iter().all(|p| p.1 >= 11.9 - 1e-3), "only the lower half stays");
++        assert!(clip_below(&shape, 30.0).is_empty(), "nothing is below the drop");
++        assert_eq!(clip_below(&shape, 0.0).len(), shape.len(), "all of it is below the top");
++    }
++}
+-- 
+2.55.0.windows.3
+

@@ -1,0 +1,1214 @@
+From 732247541d1de7b8a8cd5d87158a2bb98612f593 Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:47:09 +0700
+Subject: [PATCH 08/10] Paste Options: a (Ctrl) button after a paste, Picture
+ in the choices, default paste
+
+Pasting a picture took a right-click, Paste Special, Picture. Now:
+- After a paste, a small `(Ctrl) v` button shows under the end of what was
+  pasted, with the ways to have pasted it: Keep Source Formatting, Merge
+  Formatting, Picture, Keep Text Only (K, M, U, T on the keyboard) and Set
+  Default Paste. Choosing one undoes the paste and pastes the same clipboard
+  again that way, from a copy of what the paste used. The button goes away when
+  anything else happens.
+- A paste of only pictures (a browser's Copy Image: a picture and an `<img>`
+  tag) pastes the picture; the HTML stays on offer through Keep Source Formatting.
+- File > Options > Advanced > Cut, copy and paste: how a plain Paste pastes a
+  copy from this program and one from another program (source, merge or text).
+- The right-click menu's Paste Options row is the same row, now with Picture.
+
+New `paste_options.rs` (tests included); hooks in `WordApp::run` (a plain Paste
+follows the default settings; a paste that changed the document offers the
+other ways), the canvas, `system_clipboard.rs` and the Options page. A copy is
+"from this program" when the system clipboard still holds the text of the
+session's own copy. `ui_shot` accepts a `clipboard` on its first line to fake the
+system clipboard.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../crates/ui-egui/examples/ui_shot.rs        |  23 +-
+ .../khiankrub/crates/ui-egui/src/canvas.rs    |  63 +-
+ .../khiankrub/crates/ui-egui/src/i18n/th.tsv  |   9 +
+ sources/khiankrub/crates/ui-egui/src/lib.rs   |  26 +
+ .../khiankrub/crates/ui-egui/src/options.rs   |   1 +
+ .../crates/ui-egui/src/paste_options.rs       | 894 ++++++++++++++++++
+ .../crates/ui-egui/src/system_clipboard.rs    |  13 +
+ 7 files changed, 995 insertions(+), 34 deletions(-)
+ create mode 100644 sources/khiankrub/crates/ui-egui/src/paste_options.rs
+
+diff --git a/sources/khiankrub/crates/ui-egui/examples/ui_shot.rs b/sources/khiankrub/crates/ui-egui/examples/ui_shot.rs
+index 3d4869e..d0022de 100644
+--- a/sources/khiankrub/crates/ui-egui/examples/ui_shot.rs
++++ b/sources/khiankrub/crates/ui-egui/examples/ui_shot.rs
+@@ -20,8 +20,9 @@
+ //! there (the context menu); `{"clickAt": [x, y]}` clicks there; `{"type": "text"}` types into the focused field. `"printHook": true` on the first
+ //! line gives the host a print hook, so File › Print shows its Print button. `"startupPanels":
+ //! "both"` (or `sidePanelOnly`, `navigationOnly`, `none`) starts the side panels as File › Options
+-//! › Show at start says, as the apps do. `"pickFile": "/abs/path"` on the first line answers every
+-//! Open dialog with that file.
++//! › Show at start says, as the apps do. `"clipboard": {"text": …, "html": …, "picture": true}` on the
++//! first line sets what the system clipboard holds, for the Paste commands. `"pickFile": "/abs/path"` on the
++//! first line answers every Open dialog with that file.
+ 
+ use wordcraft_engine::Session;
+ use wordcraft_ui_egui::{ControlRequest, Services, WordApp};
+@@ -55,6 +56,24 @@ fn main() {
+     if lines.first().is_some_and(|l| l.get("printHook").is_some()) {
+         app.services.print = Some(Box::new(|_| Ok(())));
+     }
++    // `"clipboard": {"text": "…", "html": "…", "picture": true}` on the first line: what the system
++    // clipboard holds for the Paste commands (Paste Options, 2026-12-03).
++    if let Some(c) = lines.first().and_then(|l| l.get("clipboard")) {
++        let owned = |k: &str| c.get(k).and_then(|v| v.as_str()).map(str::to_owned);
++        if let Some(t) = owned("text") {
++            app.services.clipboard_text = Some(Box::new(move || Some(t.clone())));
++        }
++        if let Some(h) = owned("html") {
++            app.services.clipboard_html = Some(Box::new(move || Some(h.clone())));
++        }
++        if c.get("picture").is_some() {
++            let (w, h) = (96usize, 60usize);
++            let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(60 + (i % w) * 150 / w) as u8, (120 + (i / w) * 100 / h) as u8, 210, 255]).collect();
++            app.services.clipboard_picture = Some(Box::new(move || {
++                Some(wordcraft_ui_egui::paste_picture::ClipboardPicture::Pixels { width: w, height: h, rgba: rgba.clone() })
++            }));
++        }
++    }
+     if thai {
+         app.session.set_thai_defaults(true);
+     }
+diff --git a/sources/khiankrub/crates/ui-egui/src/canvas.rs b/sources/khiankrub/crates/ui-egui/src/canvas.rs
+index 6318d8a..2960622 100644
+--- a/sources/khiankrub/crates/ui-egui/src/canvas.rs
++++ b/sources/khiankrub/crates/ui-egui/src/canvas.rs
+@@ -1074,6 +1074,8 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
+         app.canvas.read_first_visible = None;
+         app.canvas.read_target_page = None;
+     }
++    // Paste Options' letters and its Ctrl tap come before the page takes its keys.
++    crate::paste_options::keys(app, ui.ctx());
+     // Keys first, so this frame lays out and paints what was typed (handled after painting, a
+     // keystroke showed one frame later). Focus is the canvas's from the last frame.
+     // While "Save changes?" is up, keys answer it rather than edit the document behind it.
+@@ -1946,6 +1948,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
+     {
+         crate::mini_toolbar::show(app, ui.ctx(), sel, out.inner_rect);
+     }
++    crate::paste_options::show(app, ui.ctx(), out.inner_rect);
+     if app.session.view.read_mode {
+         // Fixed navigation chrome, independent of the horizontally moving columns.
+         let step = app.session.view.read_width * app.canvas.scale + GAP;
+@@ -3441,9 +3444,11 @@ fn paint_context_icon(ui: &Ui, rect: Rect, icon: &str, enabled: bool) {
+ }
+ 
+ /// The right-click menu's Paste Options (owner, 2026-11-24): a heading, then one button per way
+-/// to paste (Keep Source Formatting, Merge Formatting, Keep Text Only), each a clipboard with its
+-/// own badge and its name in the tooltip.
++/// to paste (Keep Source Formatting, Merge Formatting, Picture, Keep Text Only), each a clipboard
++/// with its own badge and its name in the tooltip; the row is the one the Paste Options button
++/// shows after a paste ([`crate::paste_options`]).
+ fn paste_options(app: &mut WordApp, ui: &mut Ui) {
++    use crate::paste_options::Choice;
+     let t = crate::theme::Tokens::get(ui.ctx());
+     let on = crate::widgets::enabled(app, "edit.paste");
+     ui.horizontal(|ui| {
+@@ -3454,39 +3459,33 @@ fn paste_options(app: &mut WordApp, ui: &mut Ui) {
+         let color = if on { t.text } else { t.text_disabled };
+         ui.label(egui::RichText::new(tl!("Paste Options:")).strong().color(color));
+     });
++    let ctx = ui.ctx().clone();
++    let picture = on && crate::paste_options::may_hold_picture(app, &ctx) && crate::widgets::enabled(app, "edit.pasteSpecial");
++    let enabled = [
++        on,
++        on && crate::widgets::enabled(app, "edit.pasteMerge"),
++        picture,
++        on && crate::widgets::enabled(app, "edit.pasteText"),
++    ];
++    let mut clicked = None;
+     ui.horizontal(|ui| {
+         ui.add_space(26.0);
+-        ui.spacing_mut().item_spacing.x = 4.0;
+-        for (badge, name, id) in [
+-            ("painter", "Keep Source Formatting", "edit.paste"),
+-            ("merge", "Merge Formatting", "edit.pasteMerge"),
+-            ("A", "Keep Text Only", "edit.pasteText"),
+-        ] {
+-            let enabled = on && crate::widgets::enabled(app, id);
+-            let (r, resp) = ui.allocate_exact_size(egui::vec2(32.0, 30.0), if enabled { Sense::click() } else { Sense::hover() });
+-            if enabled && resp.hovered() {
+-                ui.painter().rect_filled(r, 4.0, t.hover);
+-            }
+-            let (ink, accent) = if enabled { (t.icon, t.accent) } else { (t.text_disabled, t.text_disabled) };
+-            let clip = Rect::from_center_size(r.center() - egui::vec2(2.0, 1.0), egui::vec2(20.0, 20.0));
+-            crate::icons::paint(ui.painter(), clip, "paste", ink, accent);
+-            // The badge, bottom right, on the menu's colour so it reads over the clipboard.
+-            let b = Rect::from_center_size(egui::pos2(r.max.x - 9.0, r.max.y - 9.0), egui::vec2(13.0, 13.0));
+-            ui.painter().rect_filled(b.expand(1.0), 2.0, t.menu);
+-            if badge == "A" {
+-                ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, "A", crate::theme::semibold(12.0), accent);
+-            } else {
+-                crate::icons::paint(ui.painter(), b, badge, accent, accent);
+-            }
+-            let name = tl!(name);
+-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+-            let resp = resp.on_hover_text(name);
+-            if resp.clicked() {
+-                let _ = app.run(id, json!({}));
+-                ui.close();
+-            }
+-        }
++        clicked = crate::paste_options::row(ui, None, enabled);
+     });
++    match clicked {
++        Some(Choice::KeepSource) => crate::paste_options::run_explicit(app, "edit.paste"),
++        Some(Choice::Merge) => {
++            let _ = app.run("edit.pasteMerge", json!({}));
++        }
++        Some(Choice::Picture) => {
++            let _ = app.run("edit.pasteSpecial", json!({"as": "picture"}));
++        }
++        Some(Choice::TextOnly) => {
++            let _ = app.run("edit.pasteText", json!({}));
++        }
++        None => return,
++    }
++    ui.close();
+ }
+ 
+ fn context_submenu(ui: &mut Ui, icon: &str, label: &str, contents: impl FnOnce(&mut Ui)) {
+diff --git a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+index 59297f5..4c901eb 100644
+--- a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
++++ b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+@@ -2392,3 +2392,12 @@ pane tile	AutoFit	พอดีอัตโนมัติ
+ 	Blank between lines	ว่างระหว่างบรรทัด
+ 	Baseline to baseline	เส้นฐานถึงเส้นฐาน
+ 	{n} lines	{n} เท่า
++	Set Default Paste…	ตั้งค่าการวางเริ่มต้น…
++	Paste Options	ตัวเลือกการวาง
++	Cut, copy and paste	ตัด คัดลอก และวาง
++	Pasting within this program	การวางภายในโปรแกรมนี้
++	Pasting from other programs	การวางจากโปรแกรมอื่น
++	Applies to Ctrl+V and the Paste button; the Paste Options button after a paste changes one paste.	ใช้กับ Ctrl+V และปุ่มวาง ส่วนปุ่มตัวเลือกการวางหลังวางจะเปลี่ยนเฉพาะการวางครั้งนั้น
++	The document changed after the paste, so it can't be pasted another way.	เอกสารเปลี่ยนไปหลังการวาง จึงวางแบบอื่นไม่ได้แล้ว
++	The clipboard no longer has a picture.	คลิปบอร์ดไม่มีรูปภาพแล้ว
++	The clipboard has no text to paste.	คลิปบอร์ดไม่มีข้อความให้วาง
+diff --git a/sources/khiankrub/crates/ui-egui/src/lib.rs b/sources/khiankrub/crates/ui-egui/src/lib.rs
+index dc1ad4b..83f100c 100644
+--- a/sources/khiankrub/crates/ui-egui/src/lib.rs
++++ b/sources/khiankrub/crates/ui-egui/src/lib.rs
+@@ -83,6 +83,7 @@ pub mod objects;
+ pub mod picture_icons;
+ pub mod options;
+ pub mod panes;
++pub mod paste_options;
+ pub mod paste_picture;
+ pub mod pointer;
+ pub mod previews;
+@@ -463,6 +464,11 @@ pub struct UiState {
+     /// File › Options › Advanced › Editing: moving a picture or shape snaps it to alignment
+     /// guides (on by default; Alt moves freely).
+     pub alignment_guides: bool,
++    /// File › Options › Advanced › Cut, copy and paste: how a plain Paste pastes a copy made in
++    /// this program (`source`, `merge` or `text`; [`paste_options`]).
++    pub paste_same: String,
++    /// The same for a copy from another program.
++    pub paste_other: String,
+     /// File › Options › General: start on File › Home (Blank document, templates, Recent) when
+     /// the app opens without a document (#766); on, as in Word. See [`WordApp::start_screen`].
+     pub start_screen: bool,
+@@ -580,6 +586,8 @@ impl Default for UiState {
+             mini_toolbar: true,
+             font_download_notice: true,
+             alignment_guides: true,
++            paste_same: "source".into(),
++            paste_other: "source".into(),
+             start_screen: true,
+             print_backgrounds: false,
+             update_fields_before_print: false,
+@@ -629,6 +637,8 @@ pub struct WordApp {
+     pub services: Services,
+     pending_clipboard: Option<(String, u64, wordcraft_doc::Pos, wordcraft_doc::Pos, std::sync::mpsc::Receiver<Result<Value, String>>)>,
+     pub printing: printing::State,
++    /// The Paste Options button after a paste, and the keys that go with it ([`paste_options`]).
++    pub paste_options: paste_options::PasteOptions,
+     print_feedback_seen: Option<printing::Feedback>,
+     pub canvas: canvas::CanvasState,
+     /// Content control frames, check boxes and lists on the page.
+@@ -847,6 +857,7 @@ impl WordApp {
+             services,
+             pending_clipboard: None,
+             printing: Default::default(),
++            paste_options: Default::default(),
+             print_feedback_seen: None,
+             canvas: canvas::CanvasState::default(),
+             controls: Default::default(),
+@@ -1063,6 +1074,18 @@ impl WordApp {
+     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
+     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
+     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
++        // Paste Options (paste_options.rs): a plain Paste follows the default paste settings, and
++        // a paste that changed the document offers the other ways to have pasted it.
++        let id = paste_options::default_id(self, id, &params);
++        let watch = paste_options::begin(self, id);
++        let given = watch.is_some().then(|| params.clone());
++        let r = self.run_command(id, params);
++        paste_options::finish(self, id, given, watch, &r);
++        r
++    }
++
++    /// [`WordApp::run`] without Paste Options.
++    fn run_command(&mut self, id: &str, params: Value) -> Result<Value, String> {
+         if system_clipboard::is_paste(id)
+             && params.as_object().is_some_and(|p| p.is_empty())
+             && let Some(read) = self.services.read_clipboard_async.as_ref()
+@@ -1107,6 +1130,9 @@ impl WordApp {
+         if let Some(r) = system_clipboard::fill(self, id, &mut params) {
+             return r;
+         }
++        if system_clipboard::is_paste(id) {
++            paste_options::remember(self, &params);
++        }
+         // Paste without system clipboard text: a picture there is newer than our own copy (copying
+         // here replaces it with text), so it wins (#45).
+         if id == "edit.paste"
+diff --git a/sources/khiankrub/crates/ui-egui/src/options.rs b/sources/khiankrub/crates/ui-egui/src/options.rs
+index b61d465..8e1367d 100644
+--- a/sources/khiankrub/crates/ui-egui/src/options.rs
++++ b/sources/khiankrub/crates/ui-egui/src/options.rs
+@@ -781,6 +781,7 @@ fn advanced(app: &mut WordApp, ui: &mut Ui) {
+             |app, v| run(app, "ui.alignmentGuides", json!({"value": v})),
+         );
+     });
++    rows::group(ui, app, tl!("Cut, copy and paste"), None, |r, app| crate::paste_options::options_rows(r, app));
+     rows::group(ui, app, tl!("Fonts"), None, |r, app| {
+         r.switch(app, tl!("Tell me where to get a document's missing fonts"), "", app.ui.font_download_notice, |app, v| {
+             app.ui.font_download_notice = v
+diff --git a/sources/khiankrub/crates/ui-egui/src/paste_options.rs b/sources/khiankrub/crates/ui-egui/src/paste_options.rs
+new file mode 100644
+index 0000000..c157ff0
+--- /dev/null
++++ b/sources/khiankrub/crates/ui-egui/src/paste_options.rs
+@@ -0,0 +1,894 @@
++//! Paste Options: pasting a picture used to take a right-click, Paste Special, Picture; this is the
++//! paste options row after a paste, as Word has it.
++//!
++//! After a paste, a small `(Ctrl) ▾` button shows under the end of what was pasted. It opens a row
++//! of ways to have pasted it: Keep Source Formatting, Merge Formatting, Picture, Keep Text Only
++//! (K, M, U, T on the keyboard), and "Set Default Paste…". Choosing one undoes the paste and
++//! pastes the same clipboard again in that way, from a copy of what the paste used (the clipboard
++//! may be something else by then). The button goes away when anything else happens: typing, a
++//! click that moves the caret, Escape.
++//!
++//! The row of buttons ([`row`]) is shared with the right-click menu's Paste Options. Two settings
++//! (File › Options › Advanced › Cut, copy and paste) say how a plain Paste pastes within this
++//! program's own copies and from other programs. A browser's Copy Image puts the picture and an
++//! `<img>` tag on the clipboard: Paste then inserts the picture ([`html_is_only_pictures`]).
++//!
++//! The icons are drawn in code ([`crate::icons`], clipboard plus a badge); nothing is copied from
++//! any other product.
++
++use egui::{Align2, Context, Event, Id, Key, Order, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
++use serde_json::{Map, Value, json};
++use wordcraft_engine::Selection;
++
++use crate::theme::{Tokens, medium, regular, semibold};
++use crate::{WordApp, paste_picture};
++
++/// A way to have pasted.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Choice {
++    /// Keep Source Formatting: Paste as it always was.
++    KeepSource,
++    /// Merge Formatting: the copy takes the formatting around it, keeping its emphasis.
++    Merge,
++    /// Picture: the clipboard's picture.
++    Picture,
++    /// Keep Text Only.
++    TextOnly,
++}
++
++impl Choice {
++    /// In the order of the row.
++    pub const ALL: [Choice; 4] = [Choice::KeepSource, Choice::Merge, Choice::Picture, Choice::TextOnly];
++
++    /// The English name (translated with `tl!` where shown).
++    pub fn label(self) -> &'static str {
++        match self {
++            Choice::KeepSource => "Keep Source Formatting",
++            Choice::Merge => "Merge Formatting",
++            Choice::Picture => "Picture",
++            Choice::TextOnly => "Keep Text Only",
++        }
++    }
++
++    /// The key that picks it while the menu is open.
++    pub fn key(self) -> Key {
++        match self {
++            Choice::KeepSource => Key::K,
++            Choice::Merge => Key::M,
++            Choice::Picture => Key::U,
++            Choice::TextOnly => Key::T,
++        }
++    }
++
++    /// The key's letter, for the tooltip.
++    pub fn letter(self) -> &'static str {
++        match self {
++            Choice::KeepSource => "K",
++            Choice::Merge => "M",
++            Choice::Picture => "U",
++            Choice::TextOnly => "T",
++        }
++    }
++
++    /// The small picture on the clipboard icon ("A" is drawn as a letter).
++    fn badge(self) -> &'static str {
++        match self {
++            Choice::KeepSource => "painter",
++            Choice::Merge => "merge",
++            Choice::Picture => "picture",
++            Choice::TextOnly => "A",
++        }
++    }
++}
++
++/// What the paste just done was made of, kept so another choice can paste it again.
++#[derive(Clone, Debug)]
++struct Active {
++    document: u64,
++    rev: u64,
++    sel: Selection,
++    /// Undo steps the paste took (a paste of several copied picture files takes several).
++    steps: usize,
++    chosen: Choice,
++    /// The clipboard as the paste used it: `text`, `html`, `rtf` and `privateClipboard`.
++    payload: Value,
++    /// The clipboard's picture as PNG, read once when the menu opens (`None`: not looked yet,
++    /// `Some(None)`: there is none).
++    picture: Option<Option<Vec<u8>>>,
++}
++
++/// The state of Paste Options (a field of the app).
++#[derive(Default)]
++pub struct PasteOptions {
++    active: Option<Active>,
++    /// What the last paste command's params held once Paste had added the clipboard's text, HTML
++    /// and RTF to them ([`remember`]).
++    params: Option<Value>,
++    /// The next plain Paste pastes as it says (a button for Keep Source Formatting), not as the
++    /// default paste settings say.
++    explicit: bool,
++    ctrl_down: bool,
++    /// Ctrl went down and nothing else has happened since: its release is a tap.
++    ctrl_clean: bool,
++    want_open: bool,
++    menu_open: bool,
++    popup: Option<Id>,
++    /// When the clipboard's formats were last looked at for a picture, and what they said.
++    picture_hint: Option<(f64, bool)>,
++}
++
++/// A paste command about to run: the undo depth and revision before it.
++pub(crate) struct Watch {
++    depth: usize,
++    rev: u64,
++}
++
++const CHANGED: &str = "The document changed after the paste, so it can't be pasted another way.";
++const NO_PICTURE: &str = "The clipboard no longer has a picture.";
++const NO_TEXT: &str = "The clipboard has no text to paste.";
++
++/// Start watching a command that pastes (`None` for any other).
++pub(crate) fn begin(app: &WordApp, id: &str) -> Option<Watch> {
++    crate::system_clipboard::is_paste(id).then(|| Watch { depth: app.session.undo_depth(), rev: app.session.rev() })
++}
++
++/// Paste added the clipboard to its params: keep them for Paste Options.
++pub(crate) fn remember(app: &mut WordApp, params: &Value) {
++    app.paste_options.params = Some(params.clone());
++}
++
++/// A plain Paste that the default paste settings turn into Merge Formatting or Keep Text Only.
++/// Unchanged when the setting is Keep Source Formatting (as it is until the user changes it),
++/// when the caller asked for exactly Paste ([`run_explicit`]), and when the clipboard has no
++/// text to paste that way (a picture only).
++pub(crate) fn default_id<'a>(app: &WordApp, id: &'a str, params: &Value) -> &'a str {
++    if id != "edit.paste" || app.paste_options.explicit || (app.ui.paste_same == "source" && app.ui.paste_other == "source") {
++        return id;
++    }
++    let text = params
++        .get("text")
++        .and_then(Value::as_str)
++        .map(str::to_string)
++        .or_else(|| app.services.clipboard_text.as_ref().and_then(|f| f()))
++        .filter(|t| !t.is_empty());
++    let Some(text) = text else { return id };
++    // Our own copy while the system clipboard still holds its text.
++    let same = |a: &str, b: &str| a.replace("
++", "
++") == b.replace("
++", "
++");
++    let own = app.session.clipboard.is_some() && same(&text, &app.session.clipboard_text);
++    match if own { app.ui.paste_same.as_str() } else { app.ui.paste_other.as_str() } {
++        "merge" => "edit.pasteMerge",
++        "text" => "edit.pasteText",
++        _ => id,
++    }
++}
++
++/// Run `edit.paste` as Keep Source Formatting whatever the default paste settings say.
++pub(crate) fn run_explicit(app: &mut WordApp, id: &str) {
++    app.paste_options.explicit = true;
++    let _ = app.run(id, json!({}));
++    app.paste_options.explicit = false;
++}
++
++/// A paste command has run: if it pasted, offer the other ways.
++pub(crate) fn finish(app: &mut WordApp, id: &str, given: Option<Value>, watch: Option<Watch>, r: &Result<Value, String>) {
++    let remembered = app.paste_options.params.take();
++    let (Some(w), Some(given), Ok(done)) = (watch, given, r) else { return };
++    let steps = app.session.undo_depth().saturating_sub(w.depth);
++    if steps == 0 || app.session.rev() == w.rev {
++        return;
++    }
++    let Some(chosen) = applied(id, done) else { return };
++    let payload = payload_of(&remembered.unwrap_or(given));
++    if !is_rich(app, &payload) {
++        app.paste_options.active = None;
++        return;
++    }
++    app.paste_options.active = Some(Active {
++        document: app.session.document_id(),
++        rev: app.session.rev(),
++        sel: app.session.sel.clone(),
++        steps,
++        chosen,
++        payload,
++        picture: None,
++    });
++    app.paste_options.want_open = false;
++}
++
++/// How a paste command pasted, from its result (`None` for one that only opened a dialog).
++fn applied(id: &str, done: &Value) -> Option<Choice> {
++    let as_picture = done.get("media").is_some();
++    Some(match id {
++        "edit.paste" if as_picture => Choice::Picture,
++        "edit.paste" => Choice::KeepSource,
++        "edit.pasteMerge" => Choice::Merge,
++        "edit.pasteText" => Choice::TextOnly,
++        "edit.pasteSpecial" => match done.get("pastedAs").and_then(Value::as_str)? {
++            "picture" => Choice::Picture,
++            "text" => Choice::TextOnly,
++            _ => Choice::KeepSource,
++        },
++        _ => return None,
++    })
++}
++
++/// The parts of a paste's params that say what was on the clipboard.
++fn payload_of(params: &Value) -> Value {
++    let mut out = Map::new();
++    for k in ["text", "html", "rtf", "privateClipboard"] {
++        if let Some(v) = params.get(k) {
++            out.insert(k.to_string(), v.clone());
++        }
++    }
++    Value::Object(out)
++}
++
++/// Whether the clipboard has anything but plain text: formatting to keep or drop, or this
++/// program's own copy. Plain text pastes the same in every way, so it gets no button.
++fn is_rich(app: &WordApp, payload: &Value) -> bool {
++    let has = |k: &str| payload.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty());
++    let own = payload.get("privateClipboard").and_then(Value::as_bool) == Some(true) && app.session.clipboard.is_some();
++    has("html") || has("rtf") || own
++}
++
++/// Whether `html` holds pictures and nothing else a person could read: what a browser's Copy
++/// Image puts on the clipboard beside the picture. No text outside tags, comments and the
++/// `<style>`, `<script>`, `<title>` blocks, and at least one `<img>`.
++pub fn html_is_only_pictures(html: &str) -> bool {
++    let lower = html.to_ascii_lowercase();
++    let bytes = lower.as_bytes();
++    let (mut i, mut images) = (0, 0usize);
++    while i < bytes.len() {
++        if bytes.get(i) != Some(&b'<') {
++            let c = lower.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
++            if !(c.is_whitespace() || c == '\u{a0}') {
++                // An entity for a space isn't text either.
++                let rest = lower.get(i..).unwrap_or("");
++                if let Some(entity) = ["&nbsp;", "&#160;", "&#xa0;", "&ensp;", "&emsp;"].iter().find(|e| rest.starts_with(**e)) {
++                    i += entity.len();
++                    continue;
++                }
++                return false;
++            }
++            i += c.len_utf8();
++            continue;
++        }
++        let rest = lower.get(i..).unwrap_or("");
++        if rest.starts_with("<!--") {
++            i += rest.find("-->").map_or(rest.len(), |n| n + 3);
++            continue;
++        }
++        let end = rest.find('>').map_or(rest.len(), |n| n + 1);
++        let tag = rest.get(1..end.saturating_sub(1)).unwrap_or("");
++        let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
++        if name == "img" {
++            images += 1;
++        }
++        i += end;
++        if matches!(name.as_str(), "style" | "script" | "title") && !tag.starts_with('/') {
++            let close = format!("</{name}");
++            let after = lower.get(i..).unwrap_or("");
++            i += after.find(&close).unwrap_or(after.len());
++        }
++    }
++    images > 0
++}
++
++// ---------------------------------------------------------------------------------------------
++// What the clipboard offers
++
++/// Whether the clipboard may hold a picture, from the names of its formats where the platform
++/// lists them (looked at again at most twice a second), else whatever the host can read.
++fn clipboard_may_hold_picture(app: &mut WordApp, now: f64) -> bool {
++    if app.services.clipboard_picture.is_none() {
++        return false;
++    }
++    if let Some((at, yes)) = app.paste_options.picture_hint
++        && (now - at).abs() < 0.5
++    {
++        return yes;
++    }
++    let names = app.services.clipboard_formats.as_ref().map(|f| f()).unwrap_or_default();
++    let yes = names.is_empty()
++        || names.iter().any(|n| {
++            let n = n.to_ascii_lowercase();
++            ["bitmap", "dib", "png", "image/", "jfif", "gif", "hdrop", "filename"].iter().any(|k| n.contains(k))
++        });
++    app.paste_options.picture_hint = Some((now, yes));
++    yes
++}
++
++/// Whether the clipboard may hold a picture, for a menu drawn every frame (the right-click menu).
++pub(crate) fn may_hold_picture(app: &mut WordApp, ctx: &Context) -> bool {
++    let now = ctx.input(|i| i.time);
++    clipboard_may_hold_picture(app, now)
++}
++
++/// Which of [`Choice::ALL`] the paste can still be made in.
++fn offered(app: &WordApp, active: Option<&Active>, picture: bool) -> [bool; 4] {
++    let payload = active.map(|a| &a.payload);
++    let has = |k: &str| payload.and_then(|p| p.get(k)).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty());
++    let own = payload.and_then(|p| p.get("privateClipboard")).and_then(Value::as_bool) == Some(true) && app.session.clipboard.is_some();
++    let rich_or_text = has("html") || has("rtf") || has("text") || own;
++    [rich_or_text, rich_or_text, picture, has("text") || own]
++}
++
++// ---------------------------------------------------------------------------------------------
++// Choosing another way
++
++fn still_valid(app: &WordApp, a: &Active) -> bool {
++    a.document == app.session.document_id() && a.rev == app.session.rev() && a.sel == app.session.sel
++}
++
++/// The command and params that paste the same clipboard as `choice`.
++fn command_for(a: &Active, choice: Choice) -> Result<(&'static str, Value), &'static str> {
++    let text = a.payload.get("text").and_then(Value::as_str).filter(|t| !t.is_empty());
++    match choice {
++        Choice::KeepSource => Ok(("edit.paste", a.payload.clone())),
++        Choice::Merge => Ok(("edit.pasteMerge", a.payload.clone())),
++        Choice::TextOnly => match text {
++            Some(t) => Ok(("edit.pasteText", json!({"text": t}))),
++            None if a.payload.get("privateClipboard").and_then(Value::as_bool) == Some(true) => Ok(("edit.pasteText", a.payload.clone())),
++            None => Err(NO_TEXT),
++        },
++        Choice::Picture => match &a.picture {
++            Some(Some(png)) => Ok(("edit.pasteSpecial", json!({"as": "picture", "picture": wordcraft_engine::cmd::insert::base64_encode(png)}))),
++            _ => Err(NO_PICTURE),
++        },
++    }
++}
++
++/// Undo the paste and paste the same clipboard as `choice`. When that can't be done the paste
++/// stays as it was and the status bar says why.
++pub(crate) fn choose(app: &mut WordApp, choice: Choice) {
++    let Some(a) = app.paste_options.active.clone() else { return };
++    if choice == a.chosen {
++        return;
++    }
++    if !still_valid(app, &a) {
++        app.paste_options.active = None;
++        app.status(tl!(CHANGED));
++        return;
++    }
++    let (command, params) = match command_for(&a, choice) {
++        Ok(c) => c,
++        Err(why) => {
++            app.status(tl!(why));
++            return;
++        }
++    };
++    let undone = app.session.undo_steps(a.steps);
++    let put_back = |app: &mut WordApp, n: usize| {
++        for _ in 0..n {
++            app.session.redo();
++        }
++    };
++    if undone != a.steps {
++        put_back(app, undone);
++        app.paste_options.active = None;
++        app.status(tl!(CHANGED));
++        return;
++    }
++    let depth = app.session.undo_depth();
++    match app.execute(command, params) {
++        Ok(r) if app.session.undo_depth() > depth => {
++            if choice == Choice::Picture {
++                app.select_inserted_picture(&Ok(r));
++            }
++            let sel = app.session.sel.clone();
++            let steps = app.session.undo_depth().saturating_sub(depth);
++            let (document, rev) = (app.session.document_id(), app.session.rev());
++            if let Some(active) = app.paste_options.active.as_mut() {
++                (active.document, active.rev, active.sel, active.steps, active.chosen) = (document, rev, sel, steps, choice);
++            }
++        }
++        other => {
++            // Nothing came of it: the first paste comes back.
++            let why = other.err().unwrap_or_else(|| "nothing was pasted".into());
++            put_back(app, undone);
++            app.status(why);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Keys
++
++fn is_input(e: &Event) -> bool {
++    matches!(
++        e,
++        Event::Key { .. }
++            | Event::Text(_)
++            | Event::Paste(_)
++            | Event::Copy
++            | Event::Cut
++            | Event::PointerButton { .. }
++            | Event::MouseWheel { .. }
++            | Event::Zoom(_)
++            | Event::Ime(_)
++            | Event::Touch { .. }
++    )
++}
++
++/// The letter keys of the open menu, Escape, and a tap of Ctrl. Runs every frame before the page
++/// takes its keys; the keys it uses are taken out of the frame's input so the page doesn't type
++/// them.
++pub(crate) fn keys(app: &mut WordApp, ctx: &Context) {
++    let (ctrl, events) = ctx.input(|i| (i.modifiers.ctrl, i.events.clone()));
++    // A tap of Ctrl: down and up with nothing between, after the paste.
++    let st = &mut app.paste_options;
++    if ctrl && !st.ctrl_down {
++        st.ctrl_clean = true;
++    }
++    if ctrl && events.iter().any(is_input) {
++        st.ctrl_clean = false;
++    }
++    let tapped = !ctrl && st.ctrl_down && st.ctrl_clean;
++    st.ctrl_down = ctrl;
++    if tapped && st.active.is_some() {
++        if st.menu_open {
++            if let Some(id) = st.popup {
++                egui::Popup::close_id(ctx, id);
++            }
++        } else {
++            st.want_open = true;
++        }
++    }
++    if st.active.is_none() {
++        return;
++    }
++    let menu_open = st.menu_open;
++    let mut picked = None;
++    let mut taken = false;
++    for e in &events {
++        match e {
++            Event::Key { key: Key::Escape, pressed: true, .. } if !menu_open => app.paste_options.active = None,
++            Event::Key { key, pressed: true, repeat: false, modifiers, .. } if menu_open && !modifiers.command && !modifiers.alt => {
++                if let Some(c) = Choice::ALL.into_iter().find(|c| c.key() == *key) {
++                    picked = Some(c);
++                    taken = true;
++                }
++            }
++            Event::Text(t) if menu_open && Choice::ALL.iter().any(|c| t.eq_ignore_ascii_case(c.letter())) => taken = true,
++            _ => {}
++        }
++    }
++    if taken {
++        ctx.input_mut(|i| {
++            i.events.retain(|e| match e {
++                Event::Key { key, pressed: true, modifiers, .. } => {
++                    modifiers.command || modifiers.alt || !Choice::ALL.iter().any(|c| c.key() == *key)
++                }
++                Event::Text(t) => !Choice::ALL.iter().any(|c| t.eq_ignore_ascii_case(c.letter())),
++                _ => true,
++            });
++        });
++    }
++    if let Some(c) = picked {
++        if let Some(id) = app.paste_options.popup {
++            egui::Popup::close_id(ctx, id);
++        }
++        choose(app, c);
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// The button and its menu
++
++/// The row of ways to paste: a clipboard with a badge each, `current` highlighted, the ones not
++/// `enabled` grey. Returns the one clicked.
++pub(crate) fn row(ui: &mut Ui, current: Option<Choice>, enabled: [bool; 4]) -> Option<Choice> {
++    let t = Tokens::get(ui.ctx());
++    let mut clicked = None;
++    ui.horizontal(|ui| {
++        ui.spacing_mut().item_spacing.x = 4.0;
++        for (choice, on) in Choice::ALL.into_iter().zip(enabled) {
++            let (r, resp) = ui.allocate_exact_size(vec2(36.0, 32.0), if on { Sense::click() } else { Sense::hover() });
++            if current == Some(choice) {
++                ui.painter().rect(r, 4.0, t.accent.gamma_multiply(0.2), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
++            } else if on && resp.hovered() {
++                ui.painter().rect_filled(r, 4.0, t.hover);
++            }
++            let (ink, accent) = if on { (t.icon, t.accent) } else { (t.text_disabled, t.text_disabled) };
++            let clip = Rect::from_center_size(r.center() - vec2(2.0, 1.0), vec2(22.0, 22.0));
++            crate::icons::paint(ui.painter(), clip, "paste", ink, accent);
++            // The badge, bottom right, on the menu's colour so it reads over the clipboard.
++            let b = Rect::from_center_size(pos2(r.max.x - 9.0, r.max.y - 8.0), vec2(13.0, 13.0));
++            ui.painter().rect_filled(b.expand(1.0), 2.0, t.menu);
++            if choice.badge() == "A" {
++                ui.painter().text(b.center(), Align2::CENTER_CENTER, "A", semibold(12.0), accent);
++            } else {
++                crate::icons::paint(ui.painter(), b, choice.badge(), accent, accent);
++            }
++            let name = tl!(choice.label());
++            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, on, name));
++            if resp.on_hover_text(format!("{name} ({})", choice.letter())).clicked() && on {
++                clicked = Some(choice);
++            }
++        }
++    });
++    clicked
++}
++
++/// Whether anything is in the way of showing the button: a dialog, File, Reading mode…
++fn hidden(app: &WordApp) -> bool {
++    app.dialog.is_some()
++        || app.ui.backstage
++        || app.colors.is_some()
++        || app.session.view.read_mode
++        || app.canvas.context_menu_open
++        || app.ui.keytips != crate::keytips::Phase::Off
++}
++
++/// Show the button under the end of the paste (`viewport`: the page area). Drops the offer when
++/// the document or the caret has moved on.
++pub fn show(app: &mut WordApp, ctx: &Context, viewport: Rect) {
++    let Some(a) = app.paste_options.active.clone() else {
++        app.paste_options.menu_open = false;
++        return;
++    };
++    if !still_valid(app, &a) {
++        app.paste_options.active = None;
++        app.paste_options.menu_open = false;
++        return;
++    }
++    if hidden(app) {
++        return;
++    }
++    let Some((caret, height)) = crate::canvas::caret_screen(app) else { return };
++    let size = vec2(66.0, 22.0);
++    let at = button_pos(caret, height, size, viewport);
++    if at.y < viewport.top() || at.y + size.y > viewport.bottom() {
++        return;
++    }
++    let t = Tokens::get(ctx);
++    let id = Id::new("wc_paste_options");
++    let want_open = std::mem::take(&mut app.paste_options.want_open);
++    egui::Area::new(id).order(Order::Middle).interactable(true).fixed_pos(at).show(ctx, |ui| {
++        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
++        let popup = egui::Popup::default_response_id(&resp);
++        if want_open {
++            egui::Popup::open_id(ctx, popup);
++        }
++        let open = egui::Popup::is_id_open(ctx, popup);
++        app.paste_options.popup = Some(popup);
++        app.paste_options.menu_open = open;
++        let fill = if open {
++            t.accent.gamma_multiply(0.22)
++        } else if resp.hovered() {
++            t.hover
++        } else {
++            t.menu
++        };
++        ui.painter().rect(r, 4.0, fill, Stroke::new(1.0, if open { t.accent } else { t.border_strong }), egui::StrokeKind::Inside);
++        crate::icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(15.0, 15.0)), "paste", t.icon, t.accent);
++        ui.painter().text(pos2(r.min.x + 24.0, r.center().y), Align2::LEFT_CENTER, "(Ctrl)", regular(11.5), t.text);
++        crate::icons::paint(ui.painter(), Rect::from_center_size(pos2(r.max.x - 8.0, r.center().y), vec2(9.0, 9.0)), "dropdown", t.icon, t.accent);
++        let name = tl!("Paste Options");
++        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
++        let resp = if open { resp } else { resp.on_hover_text(name) };
++        if open && a.picture.is_none() {
++            // The picture is looked at when the menu opens, once.
++            let now = ctx.input(|i| i.time);
++            let png = if clipboard_may_hold_picture(app, now) { paste_picture::clipboard_png(app) } else { None };
++            if let Some(active) = app.paste_options.active.as_mut() {
++                active.picture = Some(png);
++            }
++        }
++        egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_START).width(244.0).show(|ui| menu(app, ui));
++    });
++}
++
++/// The menu: heading, the row, Set Default Paste.
++fn menu(app: &mut WordApp, ui: &mut Ui) {
++    let t = Tokens::get(ui.ctx());
++    let Some(a) = app.paste_options.active.clone() else { return };
++    let picture = matches!(a.picture, Some(Some(_))) || a.chosen == Choice::Picture;
++    let on = offered(app, Some(&a), picture);
++    ui.set_min_width(228.0);
++    // A pale grey band, not the theme's hover colour (which would read as a selected row).
++    let band = egui::Color32::from_rgba_unmultiplied(t.border.r(), t.border.g(), t.border.b(), 70);
++    egui::Frame::new().fill(band).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
++        ui.set_width(ui.available_width());
++        ui.label(egui::RichText::new(tl!("Paste Options:")).font(semibold(13.0)).color(t.text_dim));
++    });
++    ui.add_space(2.0);
++    if let Some(choice) = row(ui, Some(a.chosen), on) {
++        choose(app, choice);
++        ui.close();
++    }
++    ui.add_space(2.0);
++    ui.separator();
++    let name = tl!("Set Default Paste…");
++    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
++    if resp.hovered() {
++        ui.painter().rect_filled(r, 4.0, t.hover);
++    }
++    ui.painter().text(r.center(), Align2::CENTER_CENTER, name, medium(13.0), t.text);
++    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
++    if resp.clicked() {
++        let _ = app.run("file.options", json!({"pane": "advanced"}));
++        ui.close();
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Settings
++
++/// The two choices of File › Options › Advanced › Cut, copy and paste: how a plain Paste pastes
++/// a copy made in this program, and one from another program.
++pub(crate) fn options_rows(r: &mut crate::settings_rows::Rows<'_>, app: &mut WordApp) {
++    use crate::widgets::SteadyUi;
++    const WAYS: [(&str, &str); 3] = [("source", "Keep Source Formatting"), ("merge", "Merge Formatting"), ("text", "Keep Text Only")];
++    let note = tl!("Applies to Ctrl+V and the Paste button; the Paste Options button after a paste changes one paste.").to_string();
++    for (label, own) in [("Pasting within this program", true), ("Pasting from other programs", false)] {
++        r.row(app, tl!(label), if own { note.as_str() } else { "" }, |ui, app| {
++            let current = if own { app.ui.paste_same.clone() } else { app.ui.paste_other.clone() };
++            let shown = WAYS.iter().find(|(code, _)| *code == current).map_or("Keep Source Formatting", |(_, n)| n);
++            egui::ComboBox::from_id_salt(("options_paste_way", own)).selected_text(tl!(shown)).width(220.0).show_ui(ui, |ui| {
++                for (code, name) in WAYS {
++                    if ui.steady_label(current == code, tl!(name)).clicked() {
++                        if own {
++                            app.ui.paste_same = code.to_string();
++                        } else {
++                            app.ui.paste_other = code.to_string();
++                        }
++                    }
++                }
++            });
++        });
++    }
++}
++
++/// Where the button goes: just under the end of the paste (the caret, `height` tall), kept inside
++/// the page area sideways.
++fn button_pos(caret: Pos2, height: f32, size: egui::Vec2, viewport: Rect) -> Pos2 {
++    let x = (caret.x + 6.0).min(viewport.right() - size.x - 8.0).max(viewport.left());
++    pos2(x, caret.y + height + 3.0)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::Services;
++    use crate::paste_picture::ClipboardPicture;
++    use wordcraft_engine::Session;
++
++    fn app_with(services: Services) -> WordApp {
++        WordApp::new(Session::new(wordcraft_doc::Document::new()), services)
++    }
++
++    fn rich_services() -> Services {
++        Services {
++            clipboard_text: Some(Box::new(|| Some("plain strong".into()))),
++            clipboard_html: Some(Box::new(|| Some("<p>plain <b>strong</b></p>".into()))),
++            clipboard_picture: Some(Box::new(|| Some(ClipboardPicture::Pixels { width: 4, height: 4, rgba: vec![200; 64] }))),
++            ..Default::default()
++        }
++    }
++
++    fn body(a: &WordApp) -> String {
++        a.session.doc.plain_text(wordcraft_doc::StoryRef::Body)
++    }
++
++    fn pictures(a: &mut WordApp) -> usize {
++        a.session.run("arrange.selectionPane", &json!({})).unwrap().as_array().map_or(0, |x| x.len())
++    }
++
++    /// Browsers' Copy Image: an `<img>` and nothing to read.
++    #[test]
++    fn html_with_only_pictures_is_recognised() {
++        for yes in [
++            r#"<img src="https://a/b.png">"#,
++            r#"<!--StartFragment--><a href="x"><img src="y" alt="a photo"></a><!--EndFragment-->"#,
++            "<html><head><style>p{color:red}</style><title>Page</title></head><body>\n <img src=x>&nbsp;<img src=y>\n</body></html>",
++            "<IMG SRC=x>",
++        ] {
++            assert!(html_is_only_pictures(yes), "{yes}");
++        }
++        for no in [
++            "",
++            "<p>no picture</p>",
++            "<img src=x> caption",
++            "<p>hello <img src=x></p>",
++            "<table><tr><td>1</td></tr></table><img src=x>",
++            "plain text",
++            "<b>bold</b>",
++        ] {
++            assert!(!html_is_only_pictures(no), "{no}");
++        }
++        // Hostile: unclosed tags and comments, a lone `<`, multibyte text.
++        for odd in ["<", "<img", "<!-- <img src=x>", "<style>", "<img src=x><", "ก<img src=x>", "<img src=\"é\">é"] {
++            let _ = html_is_only_pictures(odd);
++        }
++    }
++
++    /// A paste of rich text offers the other ways; a paste of plain text doesn't.
++    #[test]
++    fn a_rich_paste_offers_choices_and_plain_text_does_not() {
++        let mut a = app_with(rich_services());
++        a.run("edit.paste", json!({"text": "plain strong"})).unwrap();
++        let active = a.paste_options.active.clone().expect("the HTML on the clipboard makes it a rich paste");
++        assert_eq!((active.chosen, active.steps), (Choice::KeepSource, 1));
++        let mut b = app_with(Services { clipboard_text: Some(Box::new(|| Some("just text".into()))), ..Default::default() });
++        b.run("edit.paste", json!({})).unwrap();
++        assert!(b.paste_options.active.is_none(), "plain text pastes the same every way");
++    }
++
++    /// Choosing another way undoes the paste and pastes the clipboard that was there, even after
++    /// the clipboard has changed.
++    #[test]
++    fn choosing_text_only_repastes_from_the_copy_of_the_clipboard() {
++        let mut a = app_with(rich_services());
++        a.run("edit.paste", json!({"text": "plain strong"})).unwrap();
++        let depth = a.session.undo_depth();
++        // The clipboard is something else now.
++        a.services.clipboard_text = Some(Box::new(|| Some("other".into())));
++        a.services.clipboard_html = Some(Box::new(|| Some("<p>other</p>".into())));
++        choose(&mut a, Choice::TextOnly);
++        assert_eq!(body(&a).trim_end(), "plain strong", "the first clipboard, as text");
++        assert_eq!(a.session.undo_depth(), depth, "the first paste was undone, the second made: one step each");
++        assert_eq!(a.paste_options.active.as_ref().map(|x| x.chosen), Some(Choice::TextOnly));
++        // And back: Merge Formatting keeps the bold of the copy.
++        choose(&mut a, Choice::Merge);
++        assert_eq!(body(&a).trim_end(), "plain strong");
++        assert_eq!(a.paste_options.active.as_ref().map(|x| x.chosen), Some(Choice::Merge));
++        let focus = a.session.sel.focus.clone();
++        let bold = a.session.doc.para_at(&focus).and_then(|p| p.props_of_char(7).bold).unwrap_or(false);
++        assert!(bold, "Merge keeps the emphasis");
++    }
++
++    /// Picture: the clipboard's picture takes the place of the pasted text, selected, and back.
++    #[test]
++    fn choosing_picture_pastes_the_clipboard_picture() {
++        let mut a = app_with(rich_services());
++        a.run("edit.paste", json!({"text": "plain strong"})).unwrap();
++        assert_eq!(pictures(&mut a), 0);
++        // The menu looks at the clipboard's picture when it opens.
++        let png = paste_picture::clipboard_png(&a);
++        a.paste_options.active.as_mut().unwrap().picture = Some(png);
++        choose(&mut a, Choice::Picture);
++        assert_eq!(pictures(&mut a), 1, "the picture is in");
++        assert!(!body(&a).contains("plain strong"), "and the text is gone");
++        assert!(crate::objects::selected(&a).is_some(), "the new picture is selected");
++        choose(&mut a, Choice::KeepSource);
++        assert_eq!(pictures(&mut a), 0);
++        assert_eq!(body(&a).trim_end(), "plain strong");
++    }
++
++    /// A choice that can't be made leaves the paste as it was and says so.
++    #[test]
++    fn a_choice_that_cannot_be_made_keeps_the_paste() {
++        let mut a = app_with(rich_services());
++        a.run("edit.paste", json!({"text": "plain strong"})).unwrap();
++        let (text, depth) = (body(&a), a.session.undo_depth());
++        // No picture was looked at: Picture is refused.
++        choose(&mut a, Choice::Picture);
++        assert_eq!((body(&a), a.session.undo_depth()), (text.clone(), depth));
++        assert!(a.status_msg.as_ref().is_some_and(|(m, _)| m.contains("no longer has a picture")), "{:?}", a.status_msg);
++        // Typing after the paste ends the offer; choosing then does nothing to the document.
++        a.run("text.insert", json!({"text": "x"})).unwrap();
++        assert!(!still_valid(&a, a.paste_options.active.as_ref().unwrap()));
++        let typed = body(&a);
++        choose(&mut a, Choice::TextOnly);
++        assert_eq!(body(&a), typed);
++        assert!(a.paste_options.active.is_none());
++    }
++
++    /// A browser's Copy Image (a picture and an `<img>`) pastes the picture, not the tag.
++    #[test]
++    fn an_image_only_html_clipboard_pastes_the_picture() {
++        let services = Services {
++            clipboard_html: Some(Box::new(|| Some(r#"<!--StartFragment--><img src="https://x/y.png"><!--EndFragment-->"#.into()))),
++            clipboard_picture: Some(Box::new(|| Some(ClipboardPicture::Pixels { width: 4, height: 4, rgba: vec![200; 64] }))),
++            ..Default::default()
++        };
++        let mut a = app_with(services);
++        a.run("edit.paste", json!({})).unwrap();
++        assert_eq!(pictures(&mut a), 1);
++        let active = a.paste_options.active.clone().expect("its HTML is on offer");
++        assert_eq!(active.chosen, Choice::Picture);
++        assert!(active.payload.get("html").is_some(), "the HTML is kept for Keep Source Formatting");
++    }
++
++    /// The default paste settings turn a plain Paste into Merge or Text Only; the buttons that
++    /// say what they paste are exact.
++    #[test]
++    fn the_default_paste_settings_apply_to_plain_paste_only() {
++        let mut a = app_with(rich_services());
++        assert_eq!(default_id(&a, "edit.paste", &json!({})), "edit.paste", "Keep Source Formatting until changed");
++        a.ui.paste_other = "text".into();
++        assert_eq!(default_id(&a, "edit.paste", &json!({})), "edit.pasteText");
++        a.ui.paste_other = "merge".into();
++        assert_eq!(default_id(&a, "edit.paste", &json!({})), "edit.pasteMerge");
++        assert_eq!(default_id(&a, "edit.pasteText", &json!({})), "edit.pasteText", "only edit.paste is changed");
++        a.paste_options.explicit = true;
++        assert_eq!(default_id(&a, "edit.paste", &json!({})), "edit.paste", "an exact request");
++        a.paste_options.explicit = false;
++        // Through run: the text arrives without bold, and the offer says Merge was used.
++        a.run("edit.paste", json!({"text": "plain strong"})).unwrap();
++        assert_eq!(a.paste_options.active.as_ref().map(|x| x.chosen), Some(Choice::Merge));
++        // Nothing to paste as text (a picture only): the setting doesn't stop it.
++        let mut p = app_with(Services { clipboard_picture: rich_services().clipboard_picture, ..Default::default() });
++        p.ui.paste_other = "text".into();
++        assert_eq!(default_id(&p, "edit.paste", &json!({})), "edit.paste");
++    }
++
++    /// The settings survive a restart and an older settings file leaves them at Keep Source.
++    #[test]
++    fn the_default_paste_settings_are_kept_between_runs() {
++        let mut a = app_with(Services::default());
++        assert_eq!((a.ui.paste_same.as_str(), a.ui.paste_other.as_str()), ("source", "source"));
++        a.ui.paste_same = "merge".into();
++        let saved = serde_json::to_string(&a.prefs()).unwrap();
++        let mut b = app_with(Services::default());
++        b.apply_prefs(serde_json::from_str(&saved).unwrap());
++        assert_eq!(b.ui.paste_same, "merge");
++        let old: crate::UiState = serde_json::from_str(r#"{"tab":"Insert"}"#).unwrap();
++        assert_eq!((old.paste_same.as_str(), old.paste_other.as_str()), ("source", "source"));
++    }
++
++    /// Escape drops the offer; a tap of Ctrl asks for the menu, but Ctrl+V's own Ctrl doesn't.
++    #[test]
++    fn escape_ends_the_offer_and_a_tap_of_ctrl_opens_the_menu() {
++        let ctx = Context::default();
++        let run = |a: &mut WordApp, ctrl: bool, events: Vec<Event>| {
++            let mods = egui::Modifiers { ctrl, command: ctrl, ..Default::default() };
++            let events = std::iter::once(Event::ModifiersChanged(mods)).chain(events).collect();
++            let out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| keys(a, ui.ctx()));
++            out.drop_without_applying_deltas();
++        };
++        let mut a = app_with(rich_services());
++        a.run("edit.paste", json!({"text": "plain strong"})).unwrap();
++        // Ctrl+V's Ctrl: down with a key, then up.
++        let v = Event::Key { key: Key::V, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
++        run(&mut a, true, vec![v]);
++        run(&mut a, false, vec![]);
++        assert!(!a.paste_options.want_open, "Ctrl+V is not a tap");
++        // A tap.
++        run(&mut a, true, vec![]);
++        run(&mut a, false, vec![]);
++        assert!(a.paste_options.want_open, "Ctrl alone opens the menu");
++        // Escape with the menu closed.
++        let esc = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
++        run(&mut a, false, vec![esc]);
++        assert!(a.paste_options.active.is_none());
++    }
++
++    /// With the menu open the letters choose and aren't typed into the page.
++    #[test]
++    fn the_menu_letters_choose_and_are_not_typed() {
++        let ctx = Context::default();
++        let mut a = app_with(rich_services());
++        a.run("edit.paste", json!({"text": "plain strong"})).unwrap();
++        a.paste_options.menu_open = true;
++        let t_key = Event::Key { key: Key::T, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
++        let mut left = Vec::new();
++        let out = ctx.run_ui(egui::RawInput { events: vec![t_key, Event::Text("t".into())], ..Default::default() }, |ui| {
++            keys(&mut a, ui.ctx());
++            left = ui.ctx().input(|i| i.events.clone());
++        });
++        out.drop_without_applying_deltas();
++        assert!(left.is_empty(), "the key and its text are taken: {left:?}");
++        assert_eq!(a.paste_options.active.as_ref().map(|x| x.chosen), Some(Choice::TextOnly));
++        assert_eq!(body(&a).trim_end(), "plain strong");
++    }
++
++    /// The button sits under the end of the paste and the row names every choice.
++    #[test]
++    fn the_button_sits_under_the_caret() {
++        let view = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
++        let size = vec2(66.0, 22.0);
++        assert_eq!(button_pos(pos2(100.0, 200.0), 20.0, size, view), pos2(106.0, 223.0));
++        assert_eq!(button_pos(pos2(790.0, 200.0), 20.0, size, view).x, 800.0 - 66.0 - 8.0, "kept inside on the right");
++        assert_eq!(button_pos(pos2(-50.0, 200.0), 20.0, size, view).x, 0.0, "and on the left");
++        assert_eq!(Choice::ALL.map(Choice::letter), ["K", "M", "U", "T"]);
++        for c in Choice::ALL {
++            assert!(crate::i18n::has(crate::i18n::Lang::from_code("th").unwrap(), c.label()), "{} has a Thai name", c.label());
++        }
++    }
++}
+diff --git a/sources/khiankrub/crates/ui-egui/src/system_clipboard.rs b/sources/khiankrub/crates/ui-egui/src/system_clipboard.rs
+index db29dad..4eaaaf9 100644
+--- a/sources/khiankrub/crates/ui-egui/src/system_clipboard.rs
++++ b/sources/khiankrub/crates/ui-egui/src/system_clipboard.rs
+@@ -51,7 +51,20 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
+     }
+     let fits = |t: &String| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES;
+     if let Some(html) = app.services.clipboard_html.as_ref().and_then(|f| f()).filter(fits) {
++        // A browser's Copy Image puts the picture and an `<img>` tag there, nothing to read: Paste
++        // inserts the picture (our own copy of one keeps its properties instead, below). The HTML
++        // stays on offer through Paste Options' Keep Source Formatting.
++        let picture_only = id == "edit.paste"
++            && o.get("privateClipboard").and_then(Value::as_bool) != Some(true)
++            && app.session.math.is_none()
++            && crate::paste_options::html_is_only_pictures(&html);
+         o.insert("html".into(), Value::String(html));
++        if picture_only {
++            crate::paste_options::remember(app, &Value::Object(o.clone()));
++            if let Some(Ok(r)) = paste_picture::paste(app) {
++                return Some(Ok(r));
++            }
++        }
+     }
+     if let Some(rtf) = app.services.clipboard_rtf.as_ref().and_then(|f| f()).filter(fits) {
+         o.insert("rtf".into(), Value::String(rtf));
+-- 
+2.55.0.windows.3
+

@@ -1,0 +1,76 @@
+From 7c31d24260a68505a9808de2b571f7bfb5aca5b5 Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:55:29 +0700
+Subject: [PATCH 10/10] Header picture: a blank header paragraph no longer
+ blocks a click on a picture behind it
+
+While editing the header, a Behind Text picture (an emblem) could not be
+selected by clicking where a blank header paragraph lay over it: the
+paragraph holds only the pictures' anchors, but its line band was treated as
+text. Now a header or footer paragraph with no text, space or tab in any of
+its lines is not "text" for this test, so the picture is picked there.
+
+Test: a_behind_text_picture_over_an_empty_header_line_is_picked (fails
+without the change, passes with it). The whole layout crate passes (382).
+Not tried by hand in the running window.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ sources/khiankrub/crates/layout/src/hit.rs   |  8 ++++++++
+ sources/khiankrub/crates/layout/src/tests.rs | 21 ++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/sources/khiankrub/crates/layout/src/hit.rs b/sources/khiankrub/crates/layout/src/hit.rs
+index 86024c2..1b93dce 100644
+--- a/sources/khiankrub/crates/layout/src/hit.rs
++++ b/sources/khiankrub/crates/layout/src/hit.rs
+@@ -151,6 +151,14 @@ fn hf_text_at(p: &Page, id: u32, x: f32, y: f32) -> bool {
+         })
+         .any(|(para, l0, l1, lx, ly)| {
+             let (Some(first), Some(last)) = (para.lines.get(*l0), para.lines.get(l1.checked_sub(1).unwrap_or(0))) else { return false };
++            // A paragraph with no text in it (a blank header paragraph, holding only the anchors of
++            // its pictures) has nothing to click on: a picture behind it is still picked there.
++            let has_text = (*l0..*l1).filter_map(|li| para.lines.get(li)).any(|l| {
++                para.clusters.get(l.c0..l.c1).is_some_and(|cs| cs.iter().any(|c| matches!(c.kind, crate::para::ClKind::Text | crate::para::ClKind::Space | crate::para::ClKind::Tab)))
++            });
++            if !has_text {
++                return false;
++            }
+             let bottom = ly + last.top + last.height - first.top;
+             y >= *ly - 2.0 && y <= bottom + 2.0 && x >= *lx - 40.0 && x <= lx + last.right + 40.0
+         })
+diff --git a/sources/khiankrub/crates/layout/src/tests.rs b/sources/khiankrub/crates/layout/src/tests.rs
+index 7d3f11b..16dd1f1 100644
+--- a/sources/khiankrub/crates/layout/src/tests.rs
++++ b/sources/khiankrub/crates/layout/src/tests.rs
+@@ -8075,6 +8075,27 @@ fn caret_on_an_empty_line_after_a_break_follows_alignment() {
+     assert!((x - 306.0).abs() < 1.0, "{x}");
+ }
+ 
++/// A blank header paragraph has no text to click on, so a Behind Text picture over its line is
++/// picked there (the emblem in the header of an official letter, over an empty header).
++#[test]
++fn a_behind_text_picture_over_an_empty_header_line_is_picked() {
++    use wordcraft_doc::para::{Anchor, Float, Wrap};
++    let mut d = Document::new();
++    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", Default::default()))]);
++    d.last_section.headers.default = Some(id);
++    let story = wordcraft_doc::StoryRef::Part(id);
++    let at = Pos::new(story, wordcraft_doc::Path(vec![0]), 0);
++    let behind = Float { wrap: Wrap::BehindText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 0.0, y: 0.0, ..Default::default() };
++    d.insert_object(&at, rect_shape(70.0, 70.0, behind), &Default::default()).unwrap();
++    let l = lay(&d);
++    let line = l.pages[0].header.iter().find_map(|it| match it {
++        Placed::Lines { x, y, .. } => Some((*x, *y)),
++        _ => None,
++    });
++    let (x, y) = line.expect("an empty header paragraph still has a line");
++    assert!(l.object_at_in(0, x + 10.0, y + 4.0, 0.0, story).is_some(), "the picture over the empty header line is picked");
++}
++
+ /// An In Front of Text shape anchored in a paragraph above an inline picture's, and moved over
+ /// the picture, is drawn over it and a press on it grabs the shape, not the picture.
+ #[test]
+-- 
+2.55.0.windows.3
+

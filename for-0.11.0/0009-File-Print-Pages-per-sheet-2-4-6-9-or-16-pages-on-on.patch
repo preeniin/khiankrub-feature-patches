@@ -1,0 +1,229 @@
+From 89106732e665d261d09563064b3fc820f6dd556e Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:47:09 +0700
+Subject: [PATCH 09/10] File > Print: Pages per sheet (2, 4, 6, 9 or 16 pages
+ on one sheet)
+
+A "Pages per sheet" choice on the Print page (1, 2, 4, 6, 9 or 16). The pages are
+shrunk onto each sheet in a grid (2 side by side, 4 as 2 x 2, 6 as 3 x 2,
+9 as 3 x 3, 16 as 4 x 4), keeping each page's shape, in the PDF that is
+printed or saved. Booklet printing is unchanged (it takes precedence).
+
+- `PdfOptions.pages_per_sheet` (default 1) and the grid layout in `pdf`, with
+  tests;
+- `pagesPerSheet` param of `ui.print` / `file.printPdf` (clamped to 16);
+- the Print page's row and its Thai strings.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ sources/khiankrub/crates/engine/src/print.rs  |  2 +
+ sources/khiankrub/crates/pdf/src/lib.rs       | 52 ++++++++++++++++++-
+ sources/khiankrub/crates/pdf/src/tests.rs     | 26 ++++++++++
+ .../khiankrub/crates/ui-egui/src/i18n/th.tsv  |  7 +++
+ .../crates/ui-egui/src/print_page.rs          | 15 ++++++
+ 5 files changed, 101 insertions(+), 1 deletion(-)
+
+diff --git a/sources/khiankrub/crates/engine/src/print.rs b/sources/khiankrub/crates/engine/src/print.rs
+index 6312166..c806f86 100644
+--- a/sources/khiankrub/crates/engine/src/print.rs
++++ b/sources/khiankrub/crates/engine/src/print.rs
+@@ -175,6 +175,8 @@ impl Session {
+             include_markup: markup.markup,
+             comments: markup.comments,
+             links,
++            // Pages per sheet (1, 2, 4, 6, 9 or 16).
++            pages_per_sheet: p::u64(v, "pagesPerSheet").map_or(1, |n| n.min(16) as u32),
+             ..Default::default()
+         };
+         let bytes = wordcraft_pdf::export_layout(&self.doc, &lay, &opts).map_err(|e| CmdError::Failed(e.to_string()))?;
+diff --git a/sources/khiankrub/crates/pdf/src/lib.rs b/sources/khiankrub/crates/pdf/src/lib.rs
+index 8d55b06..4b0efe9 100644
+--- a/sources/khiankrub/crates/pdf/src/lib.rs
++++ b/sources/khiankrub/crates/pdf/src/lib.rs
+@@ -99,6 +99,10 @@ pub struct PdfOptions {
+     /// Imposed sheets carry no structure tree, links or bookmarks (they would point at pages that
+     /// no longer stand alone).
+     pub booklet: bool,
++    /// Pages per sheet (File › Print): 2, 4, 6, 9 or 16 pages shrunk onto each sheet,
++    /// as the paper of the first page; any other value writes the pages one by one. A Book fold
++    /// document's sheets are not divided further. Sheets carry no structure tree or links.
++    pub pages_per_sheet: u32,
+ }
+ 
+ impl Default for PdfOptions {
+@@ -113,6 +117,7 @@ impl Default for PdfOptions {
+             compress: true,
+             links: true,
+             booklet: true,
++            pages_per_sheet: 1,
+         }
+     }
+ }
+@@ -190,8 +195,10 @@ pub fn booklet_sheets(pages: &[usize], sheets: u32) -> Vec<[Option<usize>; 2]> {
+ 
+ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[usize], outlined: &HashSet<u32>) -> Result<Attempt, PdfError> {
+     let impose = doc.settings.book_fold && opts.booklet;
++    let per_sheet = if impose { 1 } else { opts.pages_per_sheet };
++    let n_up = matches!(per_sheet, 2 | 4 | 6 | 9 | 16);
+     let imposed_opts;
+-    let opts = if impose {
++    let opts = if impose || n_up {
+         imposed_opts = PdfOptions { tagged: false, links: false, comments: false, ..opts.clone() };
+         &imposed_opts
+     } else {
+@@ -243,6 +250,49 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
+         }
+         return finish_pdf(writer, &ex);
+     }
++    if n_up {
++        let (cols, rows) = match per_sheet {
++            2 => (2usize, 1usize),
++            4 => (2, 2),
++            6 => (2, 3),
++            9 => (3, 3),
++            _ => (4, 4),
++        };
++        // Each sheet is the first page's paper; every page is shrunk to fit its cell, centred.
++        let first = pages.first().and_then(|p| lay.pages.get(*p)).ok_or(PdfError::NoPages)?;
++        let (sw, sh) = (clamp_side(first.w - first.markup), clamp_side(first.h));
++        let size = Size::from_wh(sw, sh).ok_or(PdfError::NoPages)?;
++        let (cw, ch) = (sw / cols as f32, sh / rows as f32);
++        for chunk in pages.chunks(cols * rows) {
++            let mut kp = pdf.start_page_with(PageSettings::new(size));
++            let mut s = kp.surface();
++            for (i, &pi) in chunk.iter().enumerate() {
++                let Some(page) = lay.pages.get(pi) else { return Err(PdfError::BadPage(pi.saturating_add(1))) };
++                let fit = Fit::of(page);
++                let (pw, ph) = (clamp_side(fit.paper_w), clamp_side(page.h));
++                let k = (cw / pw).min(ch / ph);
++                let (col, row) = ((i % cols) as f32, (i / cols) as f32);
++                let (tx, ty) = (col * cw + (cw - pw * k) / 2.0, row * ch + (ch - ph * k) / 2.0);
++                s.push_transform(&Transform::from_row(k, 0.0, 0.0, k, tx, ty));
++                let scaled = fit.k < 1.0;
++                if scaled {
++                    s.push_transform(&Transform::from_row(fit.k, 0.0, 0.0, fit.k, 0.0, fit.dy));
++                }
++                ex.links.clear();
++                ex.page(&mut s, page, pw, ph);
++                if scaled {
++                    s.pop();
++                }
++                s.pop();
++            }
++            s.finish();
++            kp.finish();
++        }
++        if let Some(error) = ex.font_error {
++            return Err(error);
++        }
++        return finish_pdf(writer, &ex);
++    }
+     if let Some(o) = ex.outline(pages) {
+         pdf.set_outline(o);
+     }
+diff --git a/sources/khiankrub/crates/pdf/src/tests.rs b/sources/khiankrub/crates/pdf/src/tests.rs
+index 4aa5734..776e952 100644
+--- a/sources/khiankrub/crates/pdf/src/tests.rs
++++ b/sources/khiankrub/crates/pdf/src/tests.rs
+@@ -1587,3 +1587,29 @@ fn book_fold_exports_imposed_sheets() {
+     let plain = hayro_syntax::Pdf::new(export(&d, &PdfOptions { booklet: false, ..Default::default() }).unwrap()).expect("parse");
+     assert_eq!(plain.pages().len(), 6);
+ }
++
++/// Pages per sheet: pages are shrunk onto sheets of the first page's paper, in reading order.
++#[test]
++fn pages_per_sheet_puts_several_pages_on_each_sheet() {
++    let mut d = Document::new();
++    d.body.clear();
++    for i in 1..=5 {
++        let mut p = Paragraph::with_text(&format!("Folio{i}"), CharProps::default());
++        p.props.page_break_before = Some(i > 1);
++        d.body.push(para_block(p));
++    }
++    let opts = PdfOptions { pages_per_sheet: 4, ..Default::default() };
++    let bytes = export(&d, &opts).unwrap();
++    let pdf = hayro_syntax::Pdf::new(bytes.clone()).expect("parse");
++    // Five pages, four to a sheet: two sheets of Letter paper.
++    let sizes: Vec<(f32, f32)> = pdf.pages().iter().map(|p| p.media_box()).map(|r| (r.width().round() as f32, r.height().round() as f32)).collect();
++    assert_eq!(sizes, vec![(612.0, 792.0); 2]);
++    let text = extract_text(&bytes);
++    assert!(squash(&text[0]).contains("Folio1") && squash(&text[0]).contains("Folio4"), "{:?}", text[0]);
++    assert!(squash(&text[1]).contains("Folio5") && !squash(&text[1]).contains("Folio4"), "{:?}", text[1]);
++    // 1 (or anything else) keeps one page per sheet.
++    for n in [0, 1, 3, 5] {
++        let plain = hayro_syntax::Pdf::new(export(&d, &PdfOptions { pages_per_sheet: n, ..Default::default() }).unwrap()).expect("parse");
++        assert_eq!(plain.pages().len(), 5, "{n}");
++    }
++}
+diff --git a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+index 4c901eb..e0545f4 100644
+--- a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
++++ b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+@@ -2401,3 +2401,10 @@ pane tile	AutoFit	พอดีอัตโนมัติ
+ 	The document changed after the paste, so it can't be pasted another way.	เอกสารเปลี่ยนไปหลังการวาง จึงวางแบบอื่นไม่ได้แล้ว
+ 	The clipboard no longer has a picture.	คลิปบอร์ดไม่มีรูปภาพแล้ว
+ 	The clipboard has no text to paste.	คลิปบอร์ดไม่มีข้อความให้วาง
++	Pages per sheet	พิมพ์หลายหน้าต่อแผ่น
++	1 Page Per Sheet	1 หน้าต่อแผ่น
++	2 Pages Per Sheet	2 หน้าต่อแผ่น
++	4 Pages Per Sheet	4 หน้าต่อแผ่น
++	6 Pages Per Sheet	6 หน้าต่อแผ่น
++	9 Pages Per Sheet	9 หน้าต่อแผ่น
++	16 Pages Per Sheet	16 หน้าต่อแผ่น
+diff --git a/sources/khiankrub/crates/ui-egui/src/print_page.rs b/sources/khiankrub/crates/ui-egui/src/print_page.rs
+index 7301005..aa09cab 100644
+--- a/sources/khiankrub/crates/ui-egui/src/print_page.rs
++++ b/sources/khiankrub/crates/ui-egui/src/print_page.rs
+@@ -28,6 +28,8 @@ pub struct PrintSettings {
+     pub preview: usize,
+     /// `auto`, `portrait` or `landscape`.
+     pub orientation: String,
++    /// Pages shrunk onto each sheet: `1`, `2`, `4`, `6`, `9` or `16`.
++    pub per_sheet: String,
+     /// The preview's zoom (1.0 is the page's real size), or `None` to fit the whole page.
+     pub zoom: Option<f32>,
+     /// Dedicated preview state, kept separate from document settings.
+@@ -81,6 +83,7 @@ impl Default for PrintSettings {
+             preview_key: None,
+             preview_prev_page: String::new(),
+             orientation: "auto".into(),
++            per_sheet: "1".into(),
+         }
+     }
+ }
+@@ -94,6 +97,7 @@ impl PrintSettings {
+             "copies": self.copies,
+             "collate": self.collate,
+             "orientation": self.orientation,
++            "pagesPerSheet": self.per_sheet.parse::<u32>().unwrap_or(1),
+         });
+         if self.range == "custom" {
+             v["pages"] = json!(self.pages);
+@@ -105,6 +109,14 @@ impl PrintSettings {
+ const RANGES: [(&str, &str); 4] = [("all", "All pages"), ("current", "Current page"), ("selection", "Selected pages"), ("custom", "Custom range")];
+ const PARITIES: [(&str, &str); 3] = [("all", "All pages in the range"), ("odd", "Odd pages only"), ("even", "Even pages only")];
+ const ORIENTATIONS: [(&str, &str); 3] = [("auto", "Auto orientation"), ("portrait", "Portrait"), ("landscape", "Landscape")];
++const PER_SHEET: [(&str, &str); 6] = [
++    ("1", "1 Page Per Sheet"),
++    ("2", "2 Pages Per Sheet"),
++    ("4", "4 Pages Per Sheet"),
++    ("6", "6 Pages Per Sheet"),
++    ("9", "9 Pages Per Sheet"),
++    ("16", "16 Pages Per Sheet"),
++];
+ 
+ /// A choice list over `(id, label)` pairs; true when the choice changed.
+ fn choice(ui: &mut Ui, salt: &str, current: &mut String, items: &[(&str, &str)], width: f32) -> bool {
+@@ -354,6 +366,9 @@ fn settings_panel(app: &mut WordApp, ui: &mut Ui, panel: Rect, lay: &DocLayout,
+             row(ui, "Orientation", |ui| {
+                 choice(ui, "print_orientation", &mut app.ui.print.orientation, &ORIENTATIONS, CHOICE_W);
+             });
++            row(ui, "Pages per sheet", |ui| {
++                choice(ui, "print_per_sheet", &mut app.ui.print.per_sheet, &PER_SHEET, CHOICE_W);
++            });
+             // Print Markup (a print setting, as in Word): the comments beside each page.
+             row(ui, "Print Markup", |ui| {
+                 let mut markup = app.session.prefs.print_markup;
+-- 
+2.55.0.windows.3
+

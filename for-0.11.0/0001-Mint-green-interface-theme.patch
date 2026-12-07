@@ -1,0 +1,623 @@
+From 87f5c56bc2a253aeb3eb3b4de43e8d196872c7b4 Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:47:07 +0700
+Subject: [PATCH 01/10] Mint green interface theme
+
+A fourth interface theme next to Light, Dark and System: a lime-mint band
+(#B9FF66) with near-black ink (#191A23). The band is light, so everything the
+interface paints on it by hand asks `mint_theme::nav_wash` / `motif_base` for
+ink instead of white (File sidebar, the band's Thai motif, the About /
+Check for Updates / Commands rows). The Top band colour choice is greyed out
+under it, since the theme sets its own.
+
+New file `ui-egui/src/mint_theme.rs` (with tests); small hooks in `theme.rs`,
+`backstage.rs`, `band_motifs.rs`, `options.rs`, `lib.rs` and `th.tsv`.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../khiankrub/crates/ui-egui/src/backstage.rs |   8 +-
+ .../crates/ui-egui/src/band_motifs.rs         |  15 +-
+ .../khiankrub/crates/ui-egui/src/i18n/th.tsv  |   2 +
+ sources/khiankrub/crates/ui-egui/src/lib.rs   |   7 +-
+ .../crates/ui-egui/src/mint_theme.rs          | 294 ++++++++++++++++++
+ .../khiankrub/crates/ui-egui/src/options.rs   |  30 +-
+ sources/khiankrub/crates/ui-egui/src/theme.rs |  33 +-
+ sources/khiankrub/docs/control-protocol.md    |   4 +-
+ 8 files changed, 359 insertions(+), 34 deletions(-)
+ create mode 100644 sources/khiankrub/crates/ui-egui/src/mint_theme.rs
+
+diff --git a/sources/khiankrub/crates/ui-egui/src/backstage.rs b/sources/khiankrub/crates/ui-egui/src/backstage.rs
+index 797c75f..3ddc635 100644
+--- a/sources/khiankrub/crates/ui-egui/src/backstage.rs
++++ b/sources/khiankrub/crates/ui-egui/src/backstage.rs
+@@ -242,13 +242,15 @@ const NAV_TEXT_X: f32 = 50.0;
+ /// The icon before a File menu entry's label, in the label's colour (one colour on the blue).
+ /// A small item at the bottom of the File menu (About, Check for Updates, Commands). True when clicked.
+ fn bottom_item(ui: &mut Ui, icon: &str, label: &str) -> bool {
++    // White on a deep band, ink on the Mint green theme's light one.
++    let wash = crate::mint_theme::nav_wash(ui.ctx());
+     let (r, resp) = ui.allocate_exact_size(vec2(200.0, 32.0), Sense::click());
+     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tl!(label)));
+     if resp.hovered() {
+-        ui.painter().rect_filled(r, 0.0, egui::Color32::from_white_alpha(26));
++        ui.painter().rect_filled(r, 0.0, wash.hover);
+     }
+-    nav_icon(ui, r, icon, egui::Color32::WHITE);
+-    ui.painter().text(pos2(r.min.x + NAV_TEXT_X, r.center().y), Align2::LEFT_CENTER, tl!(label), regular(13.0), egui::Color32::WHITE);
++    nav_icon(ui, r, icon, wash.ink);
++    ui.painter().text(pos2(r.min.x + NAV_TEXT_X, r.center().y), Align2::LEFT_CENTER, tl!(label), regular(13.0), wash.ink);
+     resp.clicked()
+ }
+ 
+diff --git a/sources/khiankrub/crates/ui-egui/src/band_motifs.rs b/sources/khiankrub/crates/ui-egui/src/band_motifs.rs
+index 4f22de4..236992f 100644
+--- a/sources/khiankrub/crates/ui-egui/src/band_motifs.rs
++++ b/sources/khiankrub/crates/ui-egui/src/band_motifs.rs
+@@ -31,19 +31,19 @@ const FADE: f32 = 120.0;
+ /// Paint `motif` over `band` (clipped to the painter's clip rect). `dark`: the dark theme, where
+ /// the motif is a little fainter.
+ pub fn paint(painter: &Painter, band: Rect, motif: BandMotif, dark: bool) {
+-    draw(painter, band, motif, band.min.x + band.width() * START, if dark { 0.15 } else { 0.2 });
++    draw(painter, band, motif, band.min.x + band.width() * START, if dark { 0.15 } else { 0.2 }, crate::mint_theme::motif_base(painter.ctx()));
+ }
+ 
+ /// A sample of `motif` filling `rect` (the Options picker): no fade, a little stronger.
+ pub fn paint_sample(painter: &Painter, rect: Rect, motif: BandMotif) {
+-    draw(painter, rect, motif, rect.min.x - FADE, 0.4);
++    draw(painter, rect, motif, rect.min.x - FADE, 0.4, Color32::WHITE);
+ }
+ 
+-fn draw(painter: &Painter, band: Rect, motif: BandMotif, start: f32, opacity: f32) {
++fn draw(painter: &Painter, band: Rect, motif: BandMotif, start: f32, opacity: f32, base: Color32) {
+     if motif == BandMotif::None || band.width() < 1.0 || band.height() < 1.0 {
+         return;
+     }
+-    let pen = Pen { painter, start, opacity };
++    let pen = Pen { painter, start, opacity, base };
+     match motif {
+         BandMotif::None => {}
+         BandMotif::PrajamYam => prajam_yam(&pen, band),
+@@ -58,13 +58,16 @@ struct Pen<'a> {
+     painter: &'a Painter,
+     start: f32,
+     opacity: f32,
++    /// White on a deep band; ink on the Mint green theme's light one.
++    base: Color32,
+ }
+ 
+ impl Pen<'_> {
+-    /// White at the motif's opacity times `k`, faded in from `start`.
++    /// The motif's colour (white, or ink on a light band) at its opacity times `k`, faded in from `start`.
+     fn white(&self, x: f32, k: f32) -> Color32 {
+         let fade = ((x - self.start) / FADE).clamp(0.0, 1.0);
+-        Color32::from_white_alpha((255.0 * self.opacity * k * fade).round() as u8)
++        let alpha = (255.0 * self.opacity * k * fade).round() as u8;
++        Color32::from_rgba_unmultiplied(self.base.r(), self.base.g(), self.base.b(), alpha)
+     }
+ 
+     /// Whether something centred at `x`, `reach` wide either side, shows at all.
+diff --git a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+index d0cac09..590f3cc 100644
+--- a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
++++ b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+@@ -1203,6 +1203,8 @@ template	Temple accounts, form 3: balance report	บัญชีวัด แบ
+ 	Ukrainian	ยูเครน
+ 	Update fields before printing	ปรับปรุงฟิลด์ก่อนพิมพ์
+ 	Use system setting	ใช้การตั้งค่าของระบบ
++	Mint green	เขียวมิ้น
++	The Mint green theme sets its own band colour.	ธีมเขียวมิ้นกำหนดสีแถบด้านบนเอง
+ 	Use the Insert key to switch overtype on and off	ใช้ปุ่ม Insert เพื่อเปิด/ปิดการพิมพ์ทับ
+ 	Use wildcards	ใช้อักขระตัวแทน
+ 	User name:	ชื่อผู้ใช้:
+diff --git a/sources/khiankrub/crates/ui-egui/src/lib.rs b/sources/khiankrub/crates/ui-egui/src/lib.rs
+index c63132d..312a31f 100644
+--- a/sources/khiankrub/crates/ui-egui/src/lib.rs
++++ b/sources/khiankrub/crates/ui-egui/src/lib.rs
+@@ -72,6 +72,7 @@ pub mod keytips;
+ mod line_looks;
+ pub mod lists_pane;
+ pub mod mini_toolbar;
++pub mod mint_theme;
+ pub mod number_select;
+ pub mod number_text;
+ pub mod numfield;
+@@ -1893,11 +1894,11 @@ impl WordApp {
+                 }
+             }
+             "ui.theme" => {
+-                // `light`, `dark` or `system` (follow the OS appearance); no value reads it.
++                // `light`, `dark`, `mint` or `system` (follow the OS appearance); no value reads it.
+                 if let Some(v) = s("value") {
+                     match theme::Appearance::from_code(v) {
+                         Some(a) => self.ui.theme = a,
+-                        None => return Some(Err(format!("unknown theme {v:?}; use light, dark or system"))),
++                        None => return Some(Err(format!("unknown theme {v:?}; use light, dark, system or mint"))),
+                     }
+                 }
+                 json!({"theme": self.ui.theme.code(), "dark": self.ui_is_dark()})
+@@ -2487,6 +2488,8 @@ impl WordApp {
+             },
+             other => other,
+         };
++        // Mint green is a light palette with its own band: `Tokens::get` needs to know.
++        mint_theme::set_on(ctx, effective == theme::Appearance::Mint);
+         if self.applied_theme != Some(effective) {
+             theme::apply(ctx, effective);
+             self.applied_theme = Some(effective);
+diff --git a/sources/khiankrub/crates/ui-egui/src/mint_theme.rs b/sources/khiankrub/crates/ui-egui/src/mint_theme.rs
+new file mode 100644
+index 0000000..3d3fa05
+--- /dev/null
++++ b/sources/khiankrub/crates/ui-egui/src/mint_theme.rs
+@@ -0,0 +1,294 @@
++//! The "Mint green" interface theme.
++//!
++//! A light theme with a lime-mint band at the top (`#B9FF66`), near-black ink (`#191A23`) for text,
++//! icons and the primary buttons, and pale-lime washes for hover, pressed and selected. It is the
++//! third palette beside Light and Dark: chosen in File › Options › General › Interface theme (or
++//! View › Interface Theme, or `ui.theme` with `mint`).
++//!
++//! The band of the other themes is deep, so everything drawn on it is white. Here the band is light,
++//! so [`Tokens::band`] answers with dark ink instead ([`Tokens::mint_band`]); the few places that
++//! painted white on the band by hand ask [`nav_wash`] and [`motif_base`] for the right colours.
++
++use egui::Color32;
++
++use crate::theme::Tokens;
++
++/// The theme's lime-mint: the band at the top and the File sidebar.
++pub const MINT: Color32 = Color32::from_rgb(0xB9, 0xFF, 0x66);
++/// Near-black with a hint of blue: text, icons and the primary buttons.
++pub const INK: Color32 = Color32::from_rgb(0x19, 0x1A, 0x23);
++/// Marks a Ui as part of the light band (its text colour override), as `BAND_MARK` does for the
++/// deep bands: [`Tokens::of`] then gives the band's colours to everything drawn in it. One blue
++/// step off [`INK`], so it cannot be mistaken for ordinary text.
++pub const BAND_MARK_INK: Color32 = Color32::from_rgb(0x19, 0x1A, 0x24);
++
++/// Where "the Mint green theme is on" is kept in the egui context, for [`Tokens::get`].
++fn flag_id() -> egui::Id {
++    egui::Id::new("khiankrub_mint_theme")
++}
++
++/// Say whether the Mint green theme is the interface theme in use: [`Tokens::get`] then gives the
++/// mint palette from the next call. Set every frame, next to the band's colour.
++pub fn set_on(ctx: &egui::Context, on: bool) {
++    ctx.data_mut(|d| d.insert_temp(flag_id(), on));
++}
++
++/// Whether the Mint green theme is on ([`set_on`]); off until set.
++pub fn is_on(ctx: &egui::Context) -> bool {
++    ctx.data(|d| d.get_temp(flag_id())).unwrap_or(false)
++}
++
++/// Relative luminance (0 black … 1 white) of an sRGB colour.
++fn luminance(c: Color32) -> f32 {
++    let channel = |v: u8| {
++        let v = f32::from(v) / 255.0;
++        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
++    };
++    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
++}
++
++/// Whether a band of this colour is light, so what is drawn on it must be dark. The deep bands
++/// (navy, teal, forest, plum, maroon, graphite) are all far below this.
++pub fn is_light_band(color: Color32) -> bool {
++    luminance(color) > 0.4
++}
++
++fn rgb(r: u8, g: u8, b: u8) -> Color32 {
++    Color32::from_rgb(r, g, b)
++}
++
++impl Tokens {
++    /// The Mint green palette: a light theme (egui's light visuals underneath) with a lime band.
++    pub fn mint() -> Tokens {
++        Tokens {
++            dark: false,
++            title_bar: MINT,
++            band_ink: INK,
++            ribbon: Color32::WHITE,
++            ribbon_button: Color32::WHITE,
++            ribbon_button_border: rgb(0xDD, 0xE3, 0xD2),
++            tab_strip: MINT,
++            canvas: rgb(0xEC, 0xF0, 0xE4),
++            panel: rgb(0xF9, 0xFA, 0xFB),
++            border: rgb(0xE0, 0xE5, 0xD8),
++            border_strong: rgb(0xB4, 0xBB, 0xA8),
++            text: INK,
++            text_dim: rgb(0x4F, 0x52, 0x60),
++            text_disabled: rgb(0xA3, 0xA9, 0xB4),
++            icon: INK,
++            // Hover, pressed and selected are three steps of the mint.
++            hover: rgb(0xEE, 0xFF, 0xD6),
++            pressed: rgb(0xD3, 0xFF, 0x94),
++            checked: rgb(0xCB, 0xFF, 0x80),
++            checked_border: rgb(0x5F, 0x9E, 0x00),
++            accent: INK,
++            accent_text: rgb(0x2B, 0x6A, 0x00),
++            on_accent: MINT,
++            input: Color32::WHITE,
++            input_border: rgb(0x6F, 0x74, 0x82),
++            group_label: rgb(0x5F, 0x64, 0x72),
++            ruler: Color32::WHITE,
++            ruler_margin: rgb(0xDC, 0xE2, 0xD0),
++            ruler_tick: rgb(0x5F, 0x64, 0x72),
++            status_bar: rgb(0xF3, 0xF3, 0xF3),
++            selection: Color32::from_rgba_unmultiplied(0x9A, 0xE8, 0x2E, 0x80),
++            menu: Color32::WHITE,
++            // Everything not listed (the find highlight, page shadow, selection handles, alignment
++            // guide, crop colours and the blue/red/green/orange) is the light theme's: `theme.rs`
++            // keeps the palette, and a test keeps fixed colours out of every other file.
++            ..Tokens::light()
++        }
++    }
++
++    /// The colours on a light band (what [`Tokens::band`] gives when the band is light): dark ink
++    /// for text and icons, darker mint for hover, and the ink itself as the accent (a dark pill with
++    /// mint text, like the theme's primary buttons).
++    pub(crate) fn mint_band(&self) -> Tokens {
++        let band = self.title_bar;
++        let ink = |a: f32| band.lerp_to_gamma(INK, a);
++        let white = |a: f32| band.lerp_to_gamma(Color32::WHITE, a);
++        Tokens {
++            text: INK,
++            text_dim: ink(0.82),
++            text_disabled: ink(0.45),
++            icon: INK,
++            hover: ink(0.12),
++            pressed: ink(0.2),
++            border: ink(0.25),
++            border_strong: ink(0.6),
++            input: white(0.55),
++            input_border: ink(0.7),
++            ribbon: white(0.1),
++            accent: INK,
++            accent_text: self.accent_text,
++            on_accent: MINT,
++            ..*self
++        }
++    }
++}
++
++/// The colours of the File page's sidebar, which is the band's colour: white lines and washes on a
++/// deep band, ink ones on a light band.
++#[derive(Clone, Copy, Debug)]
++pub struct NavWash {
++    /// Names and icons.
++    pub ink: Color32,
++    /// Names and icons of what is not available.
++    pub faint: Color32,
++    /// Behind the page that is open.
++    pub active: Color32,
++    /// Behind the row the pointer is on.
++    pub hover: Color32,
++    /// The rule above Back.
++    pub rule: Color32,
++}
++
++/// The sidebar's colours for the band in use ([`NavWash`]).
++pub fn nav_wash(ctx: &egui::Context) -> NavWash {
++    if is_light_band(Tokens::get(ctx).title_bar) {
++        let a = |alpha: u8| Color32::from_rgba_unmultiplied(INK.r(), INK.g(), INK.b(), alpha);
++        NavWash { ink: INK, faint: a(0x80), active: a(0x24), hover: a(0x14), rule: a(0x30) }
++    } else {
++        NavWash {
++            ink: Color32::WHITE,
++            faint: Color32::from_white_alpha(110),
++            active: Color32::from_white_alpha(46),
++            hover: Color32::from_white_alpha(26),
++            rule: Color32::from_white_alpha(46),
++        }
++    }
++}
++
++/// The colour the band's Thai motif is drawn in: white on a deep band, ink on a light one.
++pub fn motif_base(ctx: &egui::Context) -> Color32 {
++    if is_light_band(Tokens::get(ctx).title_bar) { INK } else { Color32::WHITE }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::theme::{Appearance, BandColor};
++
++    fn contrast(a: Color32, b: Color32) -> f32 {
++        let (x, y) = (luminance(a), luminance(b));
++        (x.max(y) + 0.05) / (x.min(y) + 0.05)
++    }
++
++    /// The reference look: the lime `#B9FF66` and the ink `#191A23`.
++    #[test]
++    fn the_palette_is_the_reference_lime_and_ink() {
++        let t = Tokens::mint();
++        assert_eq!((t.title_bar, t.tab_strip, t.text, t.accent), (MINT, MINT, INK, INK));
++        assert_eq!(MINT, Color32::from_rgb(185, 255, 102));
++        assert_eq!(INK, Color32::from_rgb(25, 26, 35));
++        assert!(!t.dark, "a light theme: egui's light visuals underneath");
++    }
++
++    /// Text and controls stay readable: ink on the page and the band, dim text, the accent's text.
++    #[test]
++    fn the_mint_theme_is_readable() {
++        let t = Tokens::mint();
++        for (name, bg) in [("ribbon", t.ribbon), ("input", t.input), ("panel", t.panel), ("menu", t.menu), ("canvas", t.canvas), ("status bar", t.status_bar)] {
++            for (what, fg) in [("text", t.text), ("dim text", t.text_dim)] {
++                let r = contrast(fg, bg);
++                assert!(r >= 4.5, "{what} on {name} is {r:.2}:1");
++            }
++        }
++        for (name, bg) in [("input", t.input), ("ribbon", t.ribbon), ("panel", t.panel), ("menu", t.menu), ("title bar", t.title_bar)] {
++            let r = contrast(t.input_border, bg);
++            assert!(r >= 3.0, "input_border on {name} is {r:.2}:1");
++        }
++        for (name, bg) in [("accent", t.accent), ("hover", t.accent_text)] {
++            let r = contrast(t.on_accent, bg);
++            assert!(r >= 4.5, "on_accent on {name} is {r:.2}:1");
++        }
++        for (name, bg) in [("hover", t.hover), ("pressed", t.pressed), ("checked", t.checked)] {
++            let r = contrast(t.text, bg);
++            assert!(r >= 7.0, "text on {name} is {r:.2}:1");
++        }
++        let r = contrast(t.ruler_tick, t.ruler);
++        assert!(r >= 4.5, "ruler numbers are {r:.2}:1");
++        assert!(luminance(t.ruler) > luminance(t.ruler_margin), "the ruler's text area is lighter than its margins");
++    }
++
++    /// The band is light, so what is drawn on it is dark: text, the dimmer labels, the contextual
++    /// tabs' green and the avatar's mint on its ink pill all reach 4.5:1; the active tab's name too.
++    #[test]
++    fn the_light_band_is_readable() {
++        let t = Tokens::mint();
++        assert!(is_light_band(t.title_bar));
++        let b = t.band();
++        assert_eq!(b.text, INK, "dark text on the light band");
++        for (name, fg) in [("text", b.text), ("text_dim", b.text_dim), ("contextual tab", b.accent_text)] {
++            let r = contrast(fg, t.title_bar);
++            assert!(r >= 4.5, "{name} on the band is {r:.2}:1");
++        }
++        assert!(contrast(b.on_accent, b.accent) >= 4.5, "the avatar's letters on its ink");
++        assert!(contrast(t.band_ink, t.ribbon) >= 4.5, "the active tab's name on the ribbon");
++        // The deep bands are not light: they keep their white text.
++        for color in BandColor::ALL {
++            assert!(!is_light_band(color.light()) && !is_light_band(color.dark()), "{color:?}");
++        }
++        assert_eq!(Tokens::light().with_band(BandColor::Teal).band().text, Color32::WHITE);
++    }
++
++    /// The setting: `mint` is a theme code that round-trips, is light, and keeps egui on its light
++    /// visuals; the context flag turns the palette on for `Tokens::get` and off again.
++    #[test]
++    fn mint_is_a_light_interface_theme() {
++        assert_eq!(Appearance::from_code(" Mint "), Some(Appearance::Mint));
++        assert_eq!(Appearance::from(String::from(Appearance::Mint)), Appearance::Mint);
++        assert!(Appearance::ALL.contains(&Appearance::Mint));
++        assert_eq!(Appearance::Mint.label(), "Mint green");
++        assert!(!Appearance::Mint.is_dark(Some(egui::Theme::Dark)), "never dark, whatever the OS says");
++        assert_eq!(Appearance::Mint.preference(), egui::ThemePreference::Light);
++
++        // A fresh context starts dark: the app installs the theme first, as `WordApp::logic` does.
++        let ctx = egui::Context::default();
++        crate::theme::apply(&ctx, Appearance::Light);
++        assert_eq!(Tokens::get(&ctx).title_bar, BandColor::Navy.light(), "navy until the theme is on");
++        crate::theme::apply(&ctx, Appearance::Mint);
++        set_on(&ctx, true);
++        let t = Tokens::get(&ctx);
++        assert_eq!((t.title_bar, t.text, t.accent), (MINT, INK, INK));
++        // The chosen band colour does not tint the mint band.
++        crate::theme::set_band(&ctx, BandColor::Maroon, crate::theme::BandMotif::None);
++        assert_eq!(Tokens::get(&ctx).title_bar, MINT);
++        // Another theme takes its own palette back, even if the flag were left on.
++        crate::theme::apply(&ctx, Appearance::Dark);
++        let t = Tokens::get(&ctx);
++        assert!(t.dark && t.title_bar == BandColor::Maroon.dark(), "the dark theme is never mint");
++        crate::theme::apply(&ctx, Appearance::Light);
++        set_on(&ctx, false);
++        assert_eq!(Tokens::get(&ctx).title_bar, BandColor::Maroon.light());
++    }
++
++    /// Installing the theme puts the mint palette into egui's light visuals (and only them).
++    #[test]
++    fn applying_mint_installs_its_visuals() {
++        let ctx = egui::Context::default();
++        crate::theme::apply(&ctx, Appearance::Mint);
++        let v = ctx.style_of(egui::Theme::Light).visuals.clone();
++        assert_eq!((v.window_fill, v.selection.bg_fill), (Tokens::mint().menu, Tokens::mint().selection));
++        assert_eq!(v.widgets.hovered.bg_fill, Tokens::mint().hover);
++        crate::theme::apply(&ctx, Appearance::Light);
++        let v = ctx.style_of(egui::Theme::Light).visuals.clone();
++        assert_eq!(v.widgets.hovered.bg_fill, Tokens::light().hover, "Light puts the usual palette back");
++    }
++
++    /// The File sidebar and the band's motif follow the band: white on the deep bands, ink on mint.
++    #[test]
++    fn sidebar_and_motif_follow_the_band() {
++        let ctx = egui::Context::default();
++        crate::theme::apply(&ctx, Appearance::Light);
++        assert_eq!(nav_wash(&ctx).ink, Color32::WHITE);
++        assert_eq!(motif_base(&ctx), Color32::WHITE);
++        crate::theme::apply(&ctx, Appearance::Mint);
++        set_on(&ctx, true);
++        let w = nav_wash(&ctx);
++        assert_eq!(w.ink, INK);
++        assert!(contrast(w.ink, MINT) >= 4.5);
++        assert!(w.active.a() > w.hover.a(), "the open page is stronger than the hovered row");
++        assert_eq!(motif_base(&ctx), INK);
++    }
++}
+diff --git a/sources/khiankrub/crates/ui-egui/src/options.rs b/sources/khiankrub/crates/ui-egui/src/options.rs
+index cc46149..b61d465 100644
+--- a/sources/khiankrub/crates/ui-egui/src/options.rs
++++ b/sources/khiankrub/crates/ui-egui/src/options.rs
+@@ -831,19 +831,25 @@ fn band_combos(app: &mut WordApp, ui: &mut Ui) {
+             }
+         }
+     });
+-    egui::ComboBox::from_id_salt("band_color").selected_text(tl!(color.label())).width(130.0).show_ui(ui, |ui| {
+-        for c in BandColor::ALL {
+-            let resp = ui
+-                .horizontal(|ui| {
+-                    sample(ui, c, BandMotif::None);
+-                    ui.steady_label(color == c, tl!(c.label()))
+-                })
+-                .inner;
+-            if resp.clicked() {
+-                run(app, "ui.bandColor", json!({"value": c.code()}));
++    // The Mint green theme has a band colour of its own: the choice is greyed out under it.
++    let mint = crate::mint_theme::is_on(ui.ctx());
++    ui.add_enabled_ui(!mint, |ui| {
++        egui::ComboBox::from_id_salt("band_color").selected_text(tl!(color.label())).width(130.0).show_ui(ui, |ui| {
++            for c in BandColor::ALL {
++                let resp = ui
++                    .horizontal(|ui| {
++                        sample(ui, c, BandMotif::None);
++                        ui.steady_label(color == c, tl!(c.label()))
++                    })
++                    .inner;
++                if resp.clicked() {
++                    run(app, "ui.bandColor", json!({"value": c.code()}));
++                }
+             }
+-        }
+-    });
++        });
++    })
++    .response
++    .on_disabled_hover_text(tl!("The Mint green theme sets its own band colour."));
+     sample(ui, color, motif);
+ }
+ 
+diff --git a/sources/khiankrub/crates/ui-egui/src/theme.rs b/sources/khiankrub/crates/ui-egui/src/theme.rs
+index f0b0c89..ce4de65 100644
+--- a/sources/khiankrub/crates/ui-egui/src/theme.rs
++++ b/sources/khiankrub/crates/ui-egui/src/theme.rs
+@@ -28,11 +28,13 @@ pub enum Appearance {
+     Light,
+     Dark,
+     System,
++    /// A light theme with a lime-mint band, [`crate::mint_theme`].
++    Mint,
+ }
+ 
+ impl Appearance {
+     /// In menu order.
+-    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
++    pub const ALL: [Appearance; 4] = [Appearance::System, Appearance::Light, Appearance::Dark, Appearance::Mint];
+ 
+     /// The value used in `ui.json` and by the `ui.theme` command.
+     pub fn code(self) -> &'static str {
+@@ -40,6 +42,7 @@ impl Appearance {
+             Appearance::Light => "light",
+             Appearance::Dark => "dark",
+             Appearance::System => "system",
++            Appearance::Mint => "mint",
+         }
+     }
+ 
+@@ -53,6 +56,7 @@ impl Appearance {
+             Appearance::Light => "Light",
+             Appearance::Dark => "Dark",
+             Appearance::System => "Use system setting",
++            Appearance::Mint => "Mint green",
+         }
+     }
+ 
+@@ -60,7 +64,7 @@ impl Appearance {
+     /// `System` falls back to light when the OS reports none.
+     pub fn is_dark(self, system: Option<egui::Theme>) -> bool {
+         match self {
+-            Appearance::Light => false,
++            Appearance::Light | Appearance::Mint => false,
+             Appearance::Dark => true,
+             Appearance::System => system == Some(egui::Theme::Dark),
+         }
+@@ -69,7 +73,7 @@ impl Appearance {
+     /// The egui theme preference: `System` stays automatic rather than resolving to a fixed theme.
+     pub fn preference(self) -> egui::ThemePreference {
+         match self {
+-            Appearance::Light => egui::ThemePreference::Light,
++            Appearance::Light | Appearance::Mint => egui::ThemePreference::Light,
+             Appearance::Dark => egui::ThemePreference::Dark,
+             Appearance::System => egui::ThemePreference::System,
+         }
+@@ -557,7 +561,13 @@ impl Tokens {
+         }
+     }
+     pub fn get(ctx: &egui::Context) -> Tokens {
+-        let t = if ctx.global_style().visuals.dark_mode { Tokens::dark() } else { Tokens::light() };
++        let dark = ctx.global_style().visuals.dark_mode;
++        // The Mint green theme has a band of its own, which the band colour setting
++        // leaves alone ([`crate::mint_theme`]).
++        if !dark && crate::mint_theme::is_on(ctx) {
++            return Tokens::mint();
++        }
++        let t = if dark { Tokens::dark() } else { Tokens::light() };
+         t.with_band(band(ctx).0)
+     }
+ 
+@@ -571,12 +581,16 @@ impl Tokens {
+     /// [`Tokens::get`]'s.
+     pub fn of(ui: &Ui) -> Tokens {
+         let t = Tokens::get(ui.ctx());
+-        if ui.visuals().override_text_color == Some(BAND_MARK) { t.band() } else { t }
++        if matches!(ui.visuals().override_text_color, Some(c) if c == BAND_MARK || c == crate::mint_theme::BAND_MARK_INK) { t.band() } else { t }
+     }
+ 
+     /// The colours on the navy band: white text and icons, lighter navy for hover, the icon's
+     /// gold for what is on or stands out.
+     pub fn band(&self) -> Tokens {
++        // A light band (the Mint green theme's) takes dark text instead of white.
++        if crate::mint_theme::is_light_band(self.title_bar) {
++            return self.mint_band();
++        }
+         let navy = self.title_bar;
+         let white = |a: u8| navy.lerp_to_gamma(Color32::WHITE, a as f32 / 255.0);
+         Tokens {
+@@ -602,9 +616,10 @@ impl Tokens {
+ /// Make `ui` part of the navy band: white text, band hover colours, and [`Tokens::of`] giving the
+ /// band's colours to what is drawn in it.
+ pub fn band_ui(ui: &mut Ui) {
+-    let b = Tokens::get(ui.ctx()).band();
++    let t = Tokens::get(ui.ctx());
++    let b = t.band();
+     let v = ui.visuals_mut();
+-    v.override_text_color = Some(BAND_MARK);
++    v.override_text_color = Some(if crate::mint_theme::is_light_band(t.title_bar) { crate::mint_theme::BAND_MARK_INK } else { BAND_MARK });
+     for (w, fill) in [
+         (&mut v.widgets.noninteractive, Color32::TRANSPARENT),
+         (&mut v.widgets.inactive, Color32::TRANSPARENT),
+@@ -612,7 +627,7 @@ pub fn band_ui(ui: &mut Ui) {
+         (&mut v.widgets.active, b.pressed),
+         (&mut v.widgets.open, b.hover),
+     ] {
+-        w.fg_stroke.color = Color32::WHITE;
++        w.fg_stroke.color = b.text;
+         w.weak_bg_fill = fill;
+         w.bg_fill = fill;
+         w.bg_stroke.color = if fill == Color32::TRANSPARENT { Color32::TRANSPARENT } else { b.border };
+@@ -1117,7 +1132,7 @@ fn tracked_job(text: &str, font: &FontId, tracking: f32, color: Color32) -> egui
+ /// Setting a concrete theme for `System` would pin the native window too, and macOS then stops
+ /// reporting appearance changes (#311).
+ pub fn apply(ctx: &egui::Context, appearance: Appearance) {
+-    ctx.set_visuals_of(egui::Theme::Light, visuals(&Tokens::light()));
++    ctx.set_visuals_of(egui::Theme::Light, visuals(&if appearance == Appearance::Mint { Tokens::mint() } else { Tokens::light() }));
+     ctx.set_visuals_of(egui::Theme::Dark, visuals(&Tokens::dark()));
+     ctx.all_styles_mut(|s| {
+         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+diff --git a/sources/khiankrub/docs/control-protocol.md b/sources/khiankrub/docs/control-protocol.md
+index c261e81..7404443 100644
+--- a/sources/khiankrub/docs/control-protocol.md
++++ b/sources/khiankrub/docs/control-protocol.md
+@@ -52,8 +52,8 @@ and set `WORDCRAFT_CONTROL_KEY` to that app's key.
+ 
+ | Method | Params | Result |
+ |---|---|---|
+-| `engine.execute` | `command`, `params` | the command's result (any id from `engine.commands`, including UI commands `ui.tab`, `ui.dialog` (`{"name": dialog, "part"?: table style part}`; `part` opens New / Modify Table Style (`newTableStyle` / `modifyTableStyle`) on that part: `wholeTable`, `headerRow`, `firstColumn`, `bandedRows`, `nwCell`… as `table.modifyStyle` names them), `ui.backstage`, `ui.zotero.*` (see `docs/zotero.md`), `ui.language` (`{"value": "auto"|"en"|"zh-hans"|"zh-hant"|"ja"|"pt-br"|"es"|"uk"|"sr"|"sr-latn"|"et"|"tr"|"ru"|"pl"|"de"|"it"|"cs"|"hu"|"fr"}`), `ui.theme` (`{"value": "system"|"light"|"dark"}`; `system` follows the OS appearance, light when it reports none), `ui.interfaceSize` (`{"value": "auto"}` or `{"percent": 50–300}`, clamped; no value reads it; `auto` keeps the system display scale, a percentage is absolute, so 100 is one screen pixel per point (#822); the result's `percent` is the size drawn at and `auto` whether it follows the system; document zoom stays `view.zoom`), `ui.animations` (`{"value": "system"|"on"|"off"}`; no value reads it; `system` follows the system's animation setting, which the desktop app reads on Windows, macOS, Linux and the BSDs and the web app from `prefers-reduced-motion`, and means on where the system doesn't say; the result's `enabled` is what the setting comes to and `system` what the system reports, `null` when it doesn't say), `ui.fileBrowser` (desktop: `{"purpose": "document"|"picture"|"recipients"|"save"}` opens WordCraft's own file browser, for when the system file dialog doesn't show up, #576), `ui.caretAnimation` (`{"value": true|false}`; no value reads it; off, the caret jumps and blinks on and off instead of gliding and fading), `ui.startScreen` (`{"value": true|false}`; no value reads it; on, the default, the desktop and web apps start on File › Home when launched with nothing to open, #766), `ui.alignmentGuides` (`{"value": true|false}`; no value reads it; on, the default, moving a picture or shape snaps it to the page, the margins and other objects, with guide lines while dragging; Alt moves freely)…) |
+-| `engine.execute` | `command`, `params` | the command's result (any id from `engine.commands`, including UI commands `ui.tab`, `ui.dialog` (`{"name": dialog, "part"?: table style part}`; `part` opens New / Modify Table Style (`newTableStyle` / `modifyTableStyle`) on that part: `wholeTable`, `headerRow`, `firstColumn`, `bandedRows`, `nwCell`… as `table.modifyStyle` names them), `ui.backstage`, `ui.zotero.*` (see `docs/zotero.md`), `ui.language` (`{"value": "auto"|"en"|"zh-hans"|"zh-hant"|"ja"|"pt-br"|"es"|"uk"|"sr"|"sr-latn"|"et"|"tr"|"ru"}`), `ui.theme` (`{"value": "system"|"light"|"dark"}`; `system` follows the OS appearance, light when it reports none), `ui.interfaceSize` (`{"value": "auto"}` or `{"percent": 50–300}`, clamped; no value reads it; `auto` keeps the system display scale, a percentage is absolute, so 100 is one screen pixel per point (#822); the result's `percent` is the size drawn at and `auto` whether it follows the system; document zoom stays `view.zoom`), `ui.animations` (`{"value": "system"|"on"|"off"}`; no value reads it; `system` follows the system's animation setting, which the desktop app reads on Windows, macOS, Linux and the BSDs and the web app from `prefers-reduced-motion`, and means on where the system doesn't say; the result's `enabled` is what the setting comes to and `system` what the system reports, `null` when it doesn't say), `ui.fileBrowser` (desktop: `{"purpose": "document"|"picture"|"recipients"|"save"}` opens WordCraft's own file browser, for when the system file dialog doesn't show up, #576), `ui.caretAnimation` (`{"value": true|false}`; no value reads it; off, the caret jumps and blinks on and off instead of gliding and fading), `ui.contextMenu` (opens the page's context menu below the caret, as Shift+F10 does)…) |
++| `engine.execute` | `command`, `params` | the command's result (any id from `engine.commands`, including UI commands `ui.tab`, `ui.dialog` (`{"name": dialog, "part"?: table style part}`; `part` opens New / Modify Table Style (`newTableStyle` / `modifyTableStyle`) on that part: `wholeTable`, `headerRow`, `firstColumn`, `bandedRows`, `nwCell`… as `table.modifyStyle` names them), `ui.backstage`, `ui.zotero.*` (see `docs/zotero.md`), `ui.language` (`{"value": "auto"|"en"|"zh-hans"|"zh-hant"|"ja"|"pt-br"|"es"|"uk"|"sr"|"sr-latn"|"et"|"tr"|"ru"|"pl"|"de"|"it"|"cs"|"hu"|"fr"}`), `ui.theme` (`{"value": "system"|"light"|"dark"|"mint"}`; `system` follows the OS appearance, light when it reports none; `mint` is KhianKrub Plus's light theme with a lime-mint band), `ui.interfaceSize` (`{"value": "auto"}` or `{"percent": 50–300}`, clamped; no value reads it; `auto` keeps the system display scale, a percentage is absolute, so 100 is one screen pixel per point (#822); the result's `percent` is the size drawn at and `auto` whether it follows the system; document zoom stays `view.zoom`), `ui.animations` (`{"value": "system"|"on"|"off"}`; no value reads it; `system` follows the system's animation setting, which the desktop app reads on Windows, macOS, Linux and the BSDs and the web app from `prefers-reduced-motion`, and means on where the system doesn't say; the result's `enabled` is what the setting comes to and `system` what the system reports, `null` when it doesn't say), `ui.fileBrowser` (desktop: `{"purpose": "document"|"picture"|"recipients"|"save"}` opens WordCraft's own file browser, for when the system file dialog doesn't show up, #576), `ui.caretAnimation` (`{"value": true|false}`; no value reads it; off, the caret jumps and blinks on and off instead of gliding and fading), `ui.startScreen` (`{"value": true|false}`; no value reads it; on, the default, the desktop and web apps start on File › Home when launched with nothing to open, #766), `ui.alignmentGuides` (`{"value": true|false}`; no value reads it; on, the default, moving a picture or shape snaps it to the page, the margins and other objects, with guide lines while dragging; Alt moves freely)…) |
++| `engine.execute` | `command`, `params` | the command's result (any id from `engine.commands`, including UI commands `ui.tab`, `ui.dialog` (`{"name": dialog, "part"?: table style part}`; `part` opens New / Modify Table Style (`newTableStyle` / `modifyTableStyle`) on that part: `wholeTable`, `headerRow`, `firstColumn`, `bandedRows`, `nwCell`… as `table.modifyStyle` names them), `ui.backstage`, `ui.zotero.*` (see `docs/zotero.md`), `ui.language` (`{"value": "auto"|"en"|"zh-hans"|"zh-hant"|"ja"|"pt-br"|"es"|"uk"|"sr"|"sr-latn"|"et"|"tr"|"ru"}`), `ui.theme` (`{"value": "system"|"light"|"dark"|"mint"}`; `system` follows the OS appearance, light when it reports none; `mint` is KhianKrub Plus's light theme with a lime-mint band), `ui.interfaceSize` (`{"value": "auto"}` or `{"percent": 50–300}`, clamped; no value reads it; `auto` keeps the system display scale, a percentage is absolute, so 100 is one screen pixel per point (#822); the result's `percent` is the size drawn at and `auto` whether it follows the system; document zoom stays `view.zoom`), `ui.animations` (`{"value": "system"|"on"|"off"}`; no value reads it; `system` follows the system's animation setting, which the desktop app reads on Windows, macOS, Linux and the BSDs and the web app from `prefers-reduced-motion`, and means on where the system doesn't say; the result's `enabled` is what the setting comes to and `system` what the system reports, `null` when it doesn't say), `ui.fileBrowser` (desktop: `{"purpose": "document"|"picture"|"recipients"|"save"}` opens WordCraft's own file browser, for when the system file dialog doesn't show up, #576), `ui.caretAnimation` (`{"value": true|false}`; no value reads it; off, the caret jumps and blinks on and off instead of gliding and fading), `ui.contextMenu` (opens the page's context menu below the caret, as Shift+F10 does)…) |
+ | `engine.commands` | — | every command: id, label, location, shortcut, params, enabled |
+ | `document.inspect` | `text?` | blocks (text, style, runs, lists, tables), parts, sections, selection, pages |
+ | `ui.inspect` | — | UI state, view, dialog, window size, page rects on screen, caret, comment balloons (`balloons`: id + screen rect; `balloon`: the selected one), perf |
+-- 
+2.55.0.windows.3
+

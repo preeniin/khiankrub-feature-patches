@@ -1,0 +1,246 @@
+From 63718d4d8aeda70b4a1f1a54edd745cecd673ec0 Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:47:08 +0700
+Subject: [PATCH 02/10] Render: average pictures down when they are shown much
+ smaller (zoomed out)
+
+A picture with small text was sharp zoomed in and fuzzy zoomed out. Pictures
+were drawn from the full-size bitmap with a bilinear sampler and no mip chain,
+so at a tenth of its size the sampler skipped nine pixels in ten and thin
+strokes broke up.
+
+Now a picture drawn at less than half of its pixel size is drawn from a copy
+halved (2x2 mean, premultiplied) as many times as needed, up to 12 levels. Each
+level is made once from the one above and kept in the existing picture cache.
+Level 0 (the normal case) takes the same path as before. The page background
+picture and the bitmaps inside metafiles are not touched.
+
+New tests in `render/src/tests_downscale.rs`: a picture of thin lines shown
+small comes out an even grey instead of random black and white; at its own size
+nothing changes; which mip level is chosen; halving of odd sizes; a cropped
+picture shown small keeps its crop.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ sources/khiankrub/crates/render/src/lib.rs    |  70 ++++++++++-
+ .../crates/render/src/tests_downscale.rs      | 113 ++++++++++++++++++
+ 2 files changed, 182 insertions(+), 1 deletion(-)
+ create mode 100644 sources/khiankrub/crates/render/src/tests_downscale.rs
+
+diff --git a/sources/khiankrub/crates/render/src/lib.rs b/sources/khiankrub/crates/render/src/lib.rs
+index 80d355d..ea81816 100644
+--- a/sources/khiankrub/crates/render/src/lib.rs
++++ b/sources/khiankrub/crates/render/src/lib.rs
+@@ -457,6 +457,65 @@ fn pixmap_for(doc: &Document, key: &str) -> Option<Arc<Pixmap>> {
+     pm
+ }
+ 
++/// The deepest level of half-size copies kept for a picture (1 / 4096 of its size).
++const MAX_MIP: u32 = 12;
++
++/// The level of the half-size chain to draw a picture from, given `eff` device pixels per picture
++/// pixel: the deepest one that still leaves the sampler a scale of at least a half. A bilinear
++/// sampler reads the four pixels around a point, so a picture drawn at a tenth of its size would
++/// skip nine in ten and thin strokes (small text) would break up; from a level that is already
++/// averaged down to about its size it reads true values (a picture with text was sharp zoomed
++/// in and fuzzy zoomed out).
++fn mip_level(eff: f64) -> u32 {
++    if !(eff.is_finite() && eff > 0.0) || eff >= 0.5 {
++        return 0;
++    }
++    ((1.0 / eff).log2().floor().max(0.0) as u32).min(MAX_MIP)
++}
++
++/// `pm` at half its size, each new pixel the mean of the (up to) four it covers. Premultiplied
++/// pixels average as they are. An odd last column or row pairs with itself. None below a pixel.
++fn halve(pm: &Pixmap) -> Option<Pixmap> {
++    let (w, h) = (pm.width() as usize, pm.height() as usize);
++    if w < 2 && h < 2 {
++        return None;
++    }
++    let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
++    let src = pm.data();
++    let at = |x: usize, y: usize| src.get(y * w + x).map_or([0u16; 4], |p| [p.r as u16, p.g as u16, p.b as u16, p.a as u16]);
++    let mut out = Vec::with_capacity(nw * nh);
++    for y in 0..nh {
++        let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
++        for x in 0..nw {
++            let (x0, x1) = (2 * x, (2 * x + 1).min(w - 1));
++            let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
++            let m = |i: usize| ((a[i] + b[i] + c[i] + d[i] + 2) / 4) as u8;
++            out.push(vello_cpu::color::PremulRgba8 { r: m(0), g: m(1), b: m(2), a: m(3) });
++        }
++    }
++    Some(Pixmap::from_parts(out, nw as u16, nh as u16))
++}
++
++/// The picture `key` (decoded as `base`) at `level` halvings, each level made once from the one
++/// above it and kept with the decoded pictures. Level 0, or a picture too small to halve that far,
++/// is `base` (or the deepest level there is).
++fn mip_pixmap(doc: &Document, key: &str, base: &Arc<Pixmap>, level: u32) -> Arc<Pixmap> {
++    if level == 0 {
++        return base.clone();
++    }
++    let Some(bytes) = doc.media.get(key) else { return base.clone() };
++    let mip_key = format!("{key}\u{1}mip{level}");
++    if let Some(Some(pm)) = lock(images()).get(&mip_key, bytes) {
++        return pm;
++    }
++    let above = mip_pixmap(doc, key, base, level - 1);
++    let Some(next) = halve(&above) else { return above };
++    let pm = Arc::new(next);
++    let size = pm.width() as usize * pm.height() as usize * 4;
++    lock(images()).insert(&mip_key, bytes, Some(pm.clone()), size);
++    pm
++}
++
+ /// Options for a page raster.
+ #[derive(Clone, Debug)]
+ pub struct RenderOptions {
+@@ -978,10 +1037,16 @@ fn draw(ctx: &mut RenderContext, doc: &Document, it: &Draw, view: Affine, visibl
+                 ctx.fill_rect(&r);
+                 return;
+             };
+-            let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
+             let [cl, ct, cr, cb] = crop.map(|v| if v.is_finite() { v.clamp(0.0, 0.95) as f64 } else { 0.0 });
+             let vis_w = (1.0 - cl - cr).max(0.05);
+             let vis_h = (1.0 - ct - cb).max(0.05);
++            // Drawn much smaller than its pixels (zoomed out), from a copy averaged down to about the
++            // size shown: the sampler reads four pixels, so from the full picture it would skip the
++            // rest and thin strokes (small text) would break up.
++            let (full_w, full_h) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
++            let eff = (r.width() / (full_w * vis_w)).max(r.height() / (full_h * vis_h)) / device_pixel(view);
++            let pm = mip_pixmap(doc, media, &pm, mip_level(eff));
++            let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
+             let sx = r.width() / (pw * vis_w);
+             let sy = r.height() / (ph * vis_h);
+             ctx.set_transform(view);
+@@ -1983,3 +2048,6 @@ fn dashed(stroke: kurbo::Stroke, w: f32, dash: wordcraft_doc::connector::LineDas
+ 
+ #[cfg(test)]
+ mod tests_color_glyphs;
++
++#[cfg(test)]
++mod tests_downscale;
+diff --git a/sources/khiankrub/crates/render/src/tests_downscale.rs b/sources/khiankrub/crates/render/src/tests_downscale.rs
+new file mode 100644
+index 0000000..6f7a9cf
+--- /dev/null
++++ b/sources/khiankrub/crates/render/src/tests_downscale.rs
+@@ -0,0 +1,113 @@
++//! Pictures shown far smaller than they are (zoomed out) stay legible: the renderer averages the
++//! pixels it skips instead of sampling past them (a picture with text was sharp zoomed in and
++//! fuzzy zoomed out).
++
++use super::*;
++use wordcraft_layout::display::Draw;
++
++/// A PNG of white with one-pixel black lines every `step` pixels in both directions: what small
++/// text looks like to a sampler (thin strokes between blank pixels).
++fn grid_png(w: u32, h: u32, step: u32) -> Vec<u8> {
++    let img =
++        image::RgbaImage::from_fn(
++            w,
++            h,
++            |x, y| {
++                if x % step == 0 || y % step == 0 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 255]) }
++            },
++        );
++    let mut png = Vec::new();
++    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
++    png
++}
++
++/// Render the picture `w` × `h` points at `scale`, as the page does at that zoom.
++fn render_picture(png: Vec<u8>, w: f32, h: f32, scale: f32) -> Rendered {
++    let mut doc = Document::new();
++    let media = doc.add_media(png, "png");
++    let items = [Draw::Image { rect: wordcraft_geom::Rect::new(0.0, 0.0, w, h), media, crop: [0.0; 4], alpha: 1.0, alt: String::new() }];
++    render_items(&doc, &items, 0.0, 0.0, w, h, scale, &Default::default())
++}
++
++/// Mean and standard deviation of the red channel away from the picture's edge.
++fn stats(r: &Rendered) -> (f64, f64) {
++    let mut v = Vec::new();
++    for y in 2..r.height.saturating_sub(2) {
++        for x in 2..r.width.saturating_sub(2) {
++            v.push(f64::from(r.pixels[(y as usize * r.width as usize + x as usize) * 4]));
++        }
++    }
++    let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
++    let var = v.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / v.len().max(1) as f64;
++    (mean, var.sqrt())
++}
++
++/// Far smaller than its pixels, a picture of thin lines comes out an even grey (the average of the
++/// pixels each output pixel covers), not black and white at random where the sampler lands.
++#[test]
++fn a_picture_shown_small_is_averaged_not_sampled() {
++    // 2400 × 1200 pixels at 240 × 120 points and a quarter scale: 40 pixels to each output pixel.
++    let r = render_picture(grid_png(2400, 1200, 6), 240.0, 120.0, 0.25);
++    assert_eq!((r.width, r.height), (60, 30));
++    let (mean, sd) = stats(&r);
++    // Lines cover 1/6 + 1/6 - 1/36 of the picture: white 0.694 of the way.
++    assert!((mean - 177.0).abs() < 8.0, "the mean stays the picture's mean: {mean}");
++    assert!(sd < 14.0, "an even grey, not speckled (sd {sd})");
++}
++
++/// At or near its own size nothing changes: no averaging below a half.
++#[test]
++fn a_picture_at_its_size_keeps_its_lines() {
++    let r = render_picture(grid_png(240, 120, 6), 240.0, 120.0, 1.0);
++    let (_, sd) = stats(&r);
++    assert!(sd > 60.0, "lines and gaps both show at 1:1 (sd {sd})");
++}
++
++/// Which level of the half-size chain a picture drawn at `eff` device pixels per picture pixel uses.
++#[test]
++fn the_mip_level_leaves_the_sampler_a_scale_between_a_half_and_one() {
++    assert_eq!(mip_level(2.0), 0, "enlarged");
++    assert_eq!(mip_level(1.0), 0);
++    assert_eq!(mip_level(0.5), 0, "half is still fine for bilinear");
++    assert_eq!(mip_level(0.49), 1);
++    assert_eq!(mip_level(0.3), 1);
++    assert_eq!(mip_level(0.25), 2);
++    assert_eq!(mip_level(0.1), 3);
++    for odd in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
++        assert_eq!(mip_level(odd), 0, "{odd} is not a scale");
++    }
++    assert!(mip_level(1e-30) <= MAX_MIP, "the chain is bounded");
++}
++
++/// Halving averages each 2 × 2 (premultiplied), repeats the last column and row of an odd size, and
++/// can't go below one pixel.
++#[test]
++fn halving_averages_blocks_and_handles_odd_sizes() {
++    let px = |r, g, b, a| vello_cpu::color::PremulRgba8 { r, g, b, a };
++    // 3 × 1: (0, 100) average to 50; the odd last pixel pairs with itself.
++    let pm = Pixmap::from_parts(vec![px(0, 0, 0, 255), px(100, 100, 100, 255), px(200, 200, 200, 255)], 3, 1);
++    let h = halve(&pm).expect("halves");
++    assert_eq!((h.width(), h.height()), (2, 1));
++    assert_eq!(h.data()[0], px(50, 50, 50, 255));
++    assert_eq!(h.data()[1], px(200, 200, 200, 255));
++    // Transparency averages too: opaque white next to clear gives half alpha.
++    let pm = Pixmap::from_parts(vec![px(255, 255, 255, 255), px(0, 0, 0, 0)], 2, 1);
++    assert_eq!(halve(&pm).expect("halves").data()[0], px(128, 128, 128, 128));
++    let one = Pixmap::from_parts(vec![px(1, 2, 3, 255)], 1, 1);
++    assert!(halve(&one).is_none(), "nothing smaller than a pixel");
++}
++
++/// A cropped picture shown small keeps its crop: only the right half (black) is on show.
++#[test]
++fn a_cropped_picture_shown_small_keeps_its_crop() {
++    let img = image::RgbaImage::from_fn(2400, 1200, |x, _| if x < 1200 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([0, 0, 0, 255]) });
++    let mut png = Vec::new();
++    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
++    let mut doc = Document::new();
++    let media = doc.add_media(png, "png");
++    let items =
++        [Draw::Image { rect: wordcraft_geom::Rect::new(0.0, 0.0, 240.0, 120.0), media, crop: [0.5, 0.0, 0.0, 0.0], alpha: 1.0, alt: String::new() }];
++    let r = render_items(&doc, &items, 0.0, 0.0, 240.0, 120.0, 0.25, &Default::default());
++    let (mean, sd) = stats(&r);
++    assert!(mean < 6.0 && sd < 6.0, "all black, none of the white half (mean {mean}, sd {sd})");
++}
+-- 
+2.55.0.windows.3
+

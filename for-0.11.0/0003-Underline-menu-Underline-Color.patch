@@ -1,0 +1,109 @@
+From 6f3c978d99ee8c8b0b97049c4046633f6abc9b2c Mon Sep 17 00:00:00 2001
+From: KhianKrub Plus <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 19:47:08 +0700
+Subject: [PATCH 03/10] Underline menu: Underline Color
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Home › Font › Underline › Underline Color: Automatic (the text's own colour) or
+a colour from the palette, as the Font dialog already allows. New command
+`format.underlineColor` (`{"color": "RRGGBB" | "auto"}`, undoable like any
+character format) with a test in the engine tests; the menu entry reuses the
+colour palette menu.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../khiankrub/crates/engine/src/cmd/format.rs  | 14 ++++++++++++++
+ sources/khiankrub/crates/engine/src/tests.rs   | 18 ++++++++++++++++++
+ .../khiankrub/crates/ui-egui/src/i18n/th.tsv   |  1 +
+ sources/khiankrub/crates/ui-egui/src/ribbon.rs |  6 ++++++
+ 4 files changed, 39 insertions(+)
+
+diff --git a/sources/khiankrub/crates/engine/src/cmd/format.rs b/sources/khiankrub/crates/engine/src/cmd/format.rs
+index 3be8431..67fa311 100644
+--- a/sources/khiankrub/crates/engine/src/cmd/format.rs
++++ b/sources/khiankrub/crates/engine/src/cmd/format.rs
+@@ -102,6 +102,9 @@ pub fn specs() -> Vec<CommandSpec> {
+         CommandSpec::new("format.growFont1", "Grow Font 1 Point", "Home › Font", |s, _| nudge_size(s, 1.0)).key("Mod+]"),
+         CommandSpec::new("format.shrinkFont1", "Shrink Font 1 Point", "Home › Font", |s, _| nudge_size(s, -1.0)).key("Mod+["),
+         CommandSpec::new("format.color", "Font Color", "Home › Font", color).params(r#"{"color": "RRGGBB" | "auto"}"#),
++        // The Underline menu's Underline Color, as in the Font dialog.
++        CommandSpec::new("format.underlineColor", "Underline Color", "Home › Font › Underline", underline_color)
++            .params(r#"{"color": "RRGGBB" | "auto"}"#),
+         CommandSpec::new("format.highlight", "Text Highlight Color", "Home › Font", highlight)
+             .params(
+                 r#"{"color": "yellow|brightGreen|turquoise|pink|blue|red|darkBlue|teal|green|violet|darkRed|darkYellow|gray50|gray25|black|none"}"#,
+@@ -304,6 +307,17 @@ fn toggle(s: &mut Session, v: &Value, get: fn(&ResolvedChar) -> bool, set: fn(&m
+     apply(s, &|c| set(c, on))
+ }
+ 
++/// `format.underlineColor`: the colour of the underline (`auto`: the text's own colour).
++fn underline_color(s: &mut Session, v: &Value) -> CmdResult {
++    let c = p::req_str(v, "color")?;
++    let rgb = if c.eq_ignore_ascii_case("auto") {
++        None
++    } else {
++        Some(Rgb::parse(c).ok_or_else(|| CmdError::Params("color must be RRGGBB or auto".into()))?)
++    };
++    apply(s, &|x| x.underline_color = rgb)
++}
++
+ fn underline(s: &mut Session, v: &Value) -> CmdResult {
+     let style = p::str(v, "style").map(Underline::from_ooxml);
+     let on = match (p::bool(v, "value"), style) {
+diff --git a/sources/khiankrub/crates/engine/src/tests.rs b/sources/khiankrub/crates/engine/src/tests.rs
+index da07354..4e6781b 100644
+--- a/sources/khiankrub/crates/engine/src/tests.rs
++++ b/sources/khiankrub/crates/engine/src/tests.rs
+@@ -9405,3 +9405,21 @@ fn save_folder_option_is_checked_saved_and_reported() {
+     assert!(r["saveFolder"].is_null());
+     let _ = std::fs::remove_dir_all(&dir);
+ }
++
++/// Underline Color: `format.underlineColor` sets the underline's colour of the
++/// selection, `auto` takes it back, and a bad colour is refused.
++#[test]
++fn underline_color_sets_and_clears_the_underline_colour() {
++    let mut s = Session::new(wordcraft_doc::Document::default());
++    s.run("text.insert", &json!({"text": "Underlined words"})).unwrap();
++    s.run("select.all", &json!({})).unwrap();
++    s.run("format.underline", &json!({"style": "single"})).unwrap();
++    s.run("format.underlineColor", &json!({"color": "C00000"})).unwrap();
++    let state = s.run("format.state", &json!({})).unwrap();
++    assert_eq!(state["underlineColor"], "C00000");
++    s.run("format.underlineColor", &json!({"color": "auto"})).unwrap();
++    let state = s.run("format.state", &json!({})).unwrap();
++    assert!(state["underlineColor"].is_null(), "auto clears it: {state}");
++    assert!(s.run("format.underlineColor", &json!({"color": "not a colour"})).is_err());
++    assert!(s.run("format.underlineColor", &json!({})).is_err());
++}
+diff --git a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+index 590f3cc..f4139eb 100644
+--- a/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
++++ b/sources/khiankrub/crates/ui-egui/src/i18n/th.tsv
+@@ -2374,3 +2374,4 @@ pane tile	AutoFit	พอดีอัตโนมัติ
+ 	Check for updates	ตรวจหาเวอร์ชันใหม่
+ 	{count} words	{count} คำ
+ 	Dictionaries for other languages	พจนานุกรมภาษาอื่น
++	Underline Color	สีเส้นใต้
+diff --git a/sources/khiankrub/crates/ui-egui/src/ribbon.rs b/sources/khiankrub/crates/ui-egui/src/ribbon.rs
+index 03c0d2e..1a22e7f 100644
+--- a/sources/khiankrub/crates/ui-egui/src/ribbon.rs
++++ b/sources/khiankrub/crates/ui-egui/src/ribbon.rs
+@@ -1945,6 +1945,12 @@ fn home(app: &mut WordApp, ui: &mut Ui) {
+                         }
+                         mi(ui, app, "Words only", "format.underline", json!({"style": "words"}));
+                         ui.separator();
++                        // Underline Color: Automatic or a colour from the palette (as in the Font dialog).
++                        ui.menu_button(tl!("Underline Color"), |ui| {
++                            mi(ui, app, "Automatic", "format.underlineColor", json!({"color": "auto"}));
++                            let theme = app.session.doc.settings.theme_colors.clone();
++                            crate::colors::menu(ui, app, &theme, Target::cmd("format.underlineColor"));
++                        });
+                         mi(ui, app, "More Underlines…", "format.fontDialog", json!({}));
+                     });
+                 }
+-- 
+2.55.0.windows.3
+
